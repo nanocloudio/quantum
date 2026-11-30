@@ -79,7 +79,7 @@ Environment=QUANTUM_ROOT=/opt/quantum
 Environment=FLUXOR_BIN=/opt/quantum/bin/fluxor
 Environment=FLUXOR_LINUX_BIN=/opt/quantum/bin/fluxor-linux
 Environment=QUANTUM_CONFIG=/etc/quantum/pi5.yaml
-Environment=RUST_LOG=info
+Environment=FLUXOR_LOG=info
 Environment=FLUXOR_PROJECT_ROOT=/opt/quantum
 WorkingDirectory=/var/lib/quantum
 ExecStart=/opt/quantum/bin/fluxor run ${QUANTUM_CONFIG}

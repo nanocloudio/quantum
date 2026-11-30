@@ -211,6 +211,9 @@ pub struct Anchor {
     /// `MSG_ANCHOR_SWAP` sequences executed, per partition.
     swap_seqs: SwapSeqs,
     conns: [AnchorConn; CONN_ID_SPACE],
+    /// The connections whose record is not `Idle`: what the step and the
+    /// whole-table decisions walk ([`ConnWatch`]).
+    watch: ConnWatch,
     hold: [u8; HOLD_MAX],
     hold_len: usize,
     ctrl_buf: [u8; CTRL_BUF],
@@ -390,6 +393,7 @@ pub fn init(a: &mut Anchor) {
     a.replay_bytes = 0;
     a.lost = [0; 2];
     a.coord_conns = [0; CONN_ID_SPACE / 8];
+    a.watch = ConnWatch::new();
     a.coord_close = [0; COORD_CLOSE_SLOTS];
     a.coord_close_len = 0;
     a.coord_calls = 0;
@@ -1224,6 +1228,7 @@ unsafe fn attach(a: &mut Anchor, sys: &SyscallTable, conn: u16, now: u64) {
     c.phase = Phase::WaitAttached;
     c.listener = listener;
     c.last_in_ms = now;
+    a.watch.watch(conn);
     if send_attach(a, sys, w, conn) {
         mon(a, sys, conn, super::MON_EV_ATTACH_REQ, b"", b"");
     } else {
@@ -1324,6 +1329,7 @@ unsafe fn close_conn(a: &mut Anchor, sys: &SyscallTable, conn: u16) {
     cm.phase = Phase::Closing;
     cm.detach_old = 0;
     cm.resume_pending = u8::from(!sent);
+    a.watch.watch(conn);
 }
 
 // ── The swap ─────────────────────────────────────────────────────────
@@ -1370,7 +1376,10 @@ pub unsafe fn start_swap(a: &mut Anchor, sys: &SyscallTable, now: u64) -> Option
     a.records_since_swap = 0;
     a.swaps = a.swaps.wrapping_add(1);
     let mut started = 0u32;
-    for i in 0..CONN_ID_SPACE {
+    let mut at = 0;
+    while let Some(conn) = a.watch.next(at) {
+        let i = usize::from(conn);
+        at = i + 1;
         let c = a.conns[i];
         if c.phase != Phase::Active || usize::from(c.worker) != from || c.detach_old != 0 {
             continue;
@@ -1459,7 +1468,10 @@ unsafe fn declare_lost(a: &mut Anchor, sys: &SyscallTable, w: usize, now: u64) {
         a.default_worker = other as u8;
     }
     dev_log(sys, 1, b"[anchor] worker lost".as_ptr(), 20);
-    for i in 0..CONN_ID_SPACE {
+    let mut at = 0;
+    while let Some(conn) = a.watch.next(at) {
+        let i = usize::from(conn);
+        at = i + 1;
         let c = a.conns[i];
         match loss_action(&c, w as u8, standby_ok) {
             LossAction::Unaffected => {}
@@ -1945,10 +1957,13 @@ pub unsafe fn step(a: &mut Anchor, sys: &SyscallTable, now: u64) {
         }
     }
     let deadline = u64::from(a.session_drain_ms);
-    // Bounded walk: only connections mid-attach or mid-handoff need a
-    // look, and they are rare relative to the table; the walk itself
-    // is 64 Ki cheap loads.
-    for i in 0..CONN_ID_SPACE {
+    // Only the connections that are not `Idle`: a replay to pump, a
+    // handoff's deadline, a keep-alive to watch. A record found `Idle`
+    // leaves the walk.
+    let mut at = 0;
+    while let Some(conn) = a.watch.next(at) {
+        let i = usize::from(conn);
+        at = i + 1;
         let c = a.conns[i];
         match c.phase {
             Phase::Active => {
@@ -1957,7 +1972,10 @@ pub unsafe fn step(a: &mut Anchor, sys: &SyscallTable, now: u64) {
                 }
                 continue;
             }
-            Phase::Idle => continue,
+            Phase::Idle => {
+                a.watch.unwatch(conn);
+                continue;
+            }
             Phase::Closing => {
                 if c.resume_pending != 0 && send_close(a, sys, i as u16) {
                     a.conns[i].resume_pending = 0;
@@ -2618,6 +2636,7 @@ pub unsafe fn on_resumed(
         a.aliases[k] = Some((named, conn));
     }
     a.conns[usize::from(conn)] = imp.conn;
+    a.watch.watch(conn);
     a.gates[slot] = GateSeat::empty();
     a.gates[slot].used = true;
     a.gates[slot].conn = conn;

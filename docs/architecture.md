@@ -91,7 +91,7 @@ simply wire to it.
 
 | Module | Domain | Description |
 |--------|--------|-------------|
-| `linux_net` / `ip` | network | TCP + UDP transport with connection tracking, carrying all client and peer traffic. `linux_net` is the `fluxor-linux` builtin; `ip` is the bare-metal equivalent, wired directly to the NIC stack. |
+| `linux_net` / `ip` | network | TCP + UDP transport with connection tracking, carrying all client and peer traffic. `linux_net` is served on Linux by the `fluxor-provider-net` host provider; `ip` is the bare-metal equivalent, wired directly to the NIC stack. |
 | `tls` | network | TLS 1.3 termination. Instantiated in the bare-metal graph. |
 | `quic` | network | QUIC server with ALPN. Instantiated only in the MQTT-over-QUIC graph, where `mqtt_quic_adapter` bridges its stream surface to `protocol`. |
 

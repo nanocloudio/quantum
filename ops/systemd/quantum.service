@@ -16,7 +16,7 @@ Environment=QUANTUM_ROOT=/opt/quantum
 Environment=FLUXOR_BIN=/opt/quantum/bin/fluxor
 Environment=FLUXOR_LINUX_BIN=/opt/quantum/bin/fluxor-linux
 Environment=QUANTUM_CONFIG=/etc/quantum/pi5.yaml
-Environment=RUST_LOG=info
+Environment=FLUXOR_LOG=info
 # The CLI resolves modules and the runtime binary from the project
 # root; pin it to the install tree so resolution never depends on the
 # working directory.

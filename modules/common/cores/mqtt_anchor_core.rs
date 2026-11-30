@@ -392,6 +392,81 @@ impl AnchorConn {
     }
 }
 
+// ── The connections a step looks at ─────────────────────────────────────────
+
+/// Connection ids a [`ConnWatch`] covers: the transport's 16-bit space.
+pub const CONN_WATCH_IDS: usize = 1 << 16;
+const CONN_WATCH_WORDS: usize = CONN_WATCH_IDS / 64;
+
+/// The connections an anchor's periodic step looks at: every one whose
+/// record is not `Idle`, one bit per connection id.
+///
+/// The anchor's records are indexed by the transport's connection id, so
+/// the whole table is 64 Ki records — megabytes, a cache miss each. The
+/// step runs on every scheduler pass, and under a crash-continuous pair
+/// every record a connection sends or takes waits on several passes, so a
+/// step that read the whole table would set the pace of every connection.
+/// The step reads 1 Ki words here instead, and only the records they name.
+///
+/// The rule that keeps it whole: a connection's bit is set wherever its
+/// record leaves `Idle` ([`ConnWatch::watch`]), and cleared only by a
+/// walker that finds the record `Idle` ([`ConnWatch::unwatch`]). Every
+/// other phase change happens to a record that is already not `Idle`.
+#[derive(Clone, Copy)]
+pub struct ConnWatch {
+    words: [u64; CONN_WATCH_WORDS],
+}
+
+impl ConnWatch {
+    pub const fn new() -> Self {
+        Self {
+            words: [0; CONN_WATCH_WORDS],
+        }
+    }
+
+    pub fn watch(&mut self, conn: u16) {
+        let i = usize::from(conn);
+        self.words[i / 64] |= 1u64 << (i % 64);
+    }
+
+    pub fn unwatch(&mut self, conn: u16) {
+        let i = usize::from(conn);
+        self.words[i / 64] &= !(1u64 << (i % 64));
+    }
+
+    pub fn watched(&self, conn: u16) -> bool {
+        let i = usize::from(conn);
+        self.words[i / 64] & (1u64 << (i % 64)) != 0
+    }
+
+    /// The lowest watched connection id at or after `from`. A walk takes
+    /// `next(0)`, then `next(id + 1)` after each, so bits set or cleared
+    /// while it runs are seen as they stand when it reaches them.
+    pub fn next(&self, from: usize) -> Option<u16> {
+        if from >= CONN_WATCH_IDS {
+            return None;
+        }
+        let mut w = from / 64;
+        let mut bits = self.words[w] & (!0u64 << (from % 64));
+        loop {
+            if bits != 0 {
+                return Some((w * 64 + bits.trailing_zeros() as usize) as u16);
+            }
+            w += 1;
+            if w == CONN_WATCH_WORDS {
+                return None;
+            }
+            bits = self.words[w];
+        }
+    }
+}
+
+impl Default for ConnWatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// FNV-1a 64 — the same hash `session_processor` keys a session by.
 pub fn fnv1a_64(data: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
