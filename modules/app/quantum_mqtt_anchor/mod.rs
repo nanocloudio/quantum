@@ -37,12 +37,6 @@
 //!   4. The `[qanchor] hb` and `[anchor] hb` lines, and telemetry.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other quantum modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -52,14 +46,14 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
-mod anchor;
+pub mod anchor;
 
 /// The MQTT codec is `protocol`'s, mounted so both front doors frame and
 /// encode MQTT identically.
 #[path = "../protocol/mqtt.rs"]
-mod mqtt;
+pub mod mqtt;
 
 fluxor_rt::define_params! {
     ModuleState;
@@ -67,7 +61,7 @@ fluxor_rt::define_params! {
     // Eight bytes naming this anchor on every session id it mints, every
     // MON_SESSION line and every swap command addressed to it.
     1, anchor_id, str, 0
-        => |s, d, len| { anchor::set_anchor_id(&mut s.anchor, d, len); };
+        => |s, d, len| { anchor::set_anchor_id(&mut s.anchor, core::slice::from_raw_parts(d, len)); };
     // Record-count swap trigger for the gates (0 = never): every N
     // forwarded envelopes every attached session moves to the other
     // worker. A deployment drives swaps with MSG_ANCHOR_SWAP instead.
@@ -133,7 +127,6 @@ fluxor_rt::define_params! {
         => |s, d, len| { s.anchor.continuity = p_u8(d, len, 0, 0) & 1; };
 }
 
-const STEP_BURST: i32 = 2;
 /// Records drained from `raw_in` per step.
 const RX_BUDGET: usize = 64;
 /// Records drained from each worker's response bus per step.
@@ -193,15 +186,6 @@ fluxor_rt::module_facts! {
     state: ModuleState,
     records: [out 1 FRAMES_OUT_MAX_RECORD = abi::CHANNEL_BUFFER_SIZE],
 }
-
-/// PIC module ABI entry: one-time process-wide init.
-///
-/// # Safety
-/// `syscalls` is a kernel-owned table whose function pointers reach live
-/// kernel routines for the lifetime of the process.
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub unsafe extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// PIC module ABI entry: construct module state.
 ///

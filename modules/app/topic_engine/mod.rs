@@ -12,12 +12,6 @@
 //! one chain, and a free stack hands out slots without a scan.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other quantum modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -27,21 +21,13 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 /// Edge routing dispositions — owner resolution, epoch comparison and
 /// fence handling. Shared with the host test bed rather than restated
 /// here, so the routing decision has exactly one definition.
 #[path = "../../common/cores/edge_routing_core.rs"]
-mod edge;
-
-/// Kernel step ABI: 0=Continue, 1=Done, 2=Burst, 3=Ready. Returning
-/// Burst re-runs the domain's exec rotation within the same tick (up to
-/// the kernel's pass cap), so a record consumed here reaches its
-/// consumer in this tick instead of the next. We burst only when a
-/// record was actually consumed: an idle graph reports no burst and the
-/// tick costs exactly one pass, as before.
-const STEP_BURST: i32 = 2;
+pub mod edge;
 
 /// `session_slot` marking a subscription whose session lives on another
 /// PRG. Mirrors `session_processor`'s constant; the two must agree.
@@ -690,16 +676,6 @@ unsafe fn fan_out(s: &mut ModuleState, sys: &SyscallTable) -> bool {
 
 fluxor_rt::module_facts! { state: ModuleState }
 
-/// PIC module ABI entry: one-time process-wide init, before any instance
-/// exists.
-///
-/// # Safety
-/// `syscalls` is a kernel-owned table whose function pointers reach live
-/// kernel routines for the lifetime of the process.
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub unsafe extern "C" fn module_init(_syscalls: *const c_void) {}
-
 /// PIC module ABI entry: construct module state in `state` (kernel-allocated
 /// from the manifest-declared `state_size`).
 ///
@@ -1098,6 +1074,11 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
 
+        // Returning Burst re-runs the domain's exec rotation within the same
+        // tick (up to the kernel's pass cap), so a record consumed here
+        // reaches its consumer in this tick instead of the next. We burst only
+        // when a record was actually consumed: an idle graph reports no burst
+        // and the tick costs exactly one pass, as before.
         if worked > 0 {
             StepReturn::Burst
         } else {

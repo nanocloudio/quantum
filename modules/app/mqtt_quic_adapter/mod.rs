@@ -34,12 +34,6 @@
 //! stream that is simply not there.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other quantum modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -49,7 +43,7 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 // Multiplexed Session Surface v1 (fluxor SDK contracts/net/mux.rs).
 // The quic foundation module speaks this contract on app_out/app_in:
@@ -174,16 +168,6 @@ fn session_slot(s: &mut ModuleState, session_id: u32) -> Option<usize> {
 }
 
 fluxor_rt::module_facts! { state: ModuleState }
-
-/// PIC module ABI entry: one-time process-wide init, before any instance
-/// exists.
-///
-/// # Safety
-/// `syscalls` is a kernel-owned table whose function pointers reach live
-/// kernel routines for the lifetime of the process.
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub unsafe extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// PIC module ABI entry: construct module state in `state` (kernel-allocated
 /// from the manifest-declared `state_size`).

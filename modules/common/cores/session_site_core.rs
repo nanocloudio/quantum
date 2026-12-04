@@ -809,6 +809,12 @@ impl SiteSubBook {
     }
 }
 
+impl Default for SiteSubBook {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SiteSubBook {
     pub const fn new() -> Self {
         Self {

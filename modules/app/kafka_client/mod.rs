@@ -38,12 +38,6 @@
 //! host/port is a documented follow-on, not built here.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other quantum modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -70,12 +64,12 @@ use abi::contracts::net::net_proto::{
 };
 
 #[path = "../../common/authority.rs"]
-mod authority;
+pub mod authority;
 use authority::{Authority, PORT_KAFKA};
 
 // The exchange contract, through the provider core's own mount of it.
 #[path = "../../common/publish_exchange.rs"]
-mod publish_exchange;
+pub mod publish_exchange;
 use publish_exchange::exchange::{outcome, RECORD_MAX};
 use publish_exchange::PublishProvider;
 
@@ -218,16 +212,6 @@ fluxor_rt::module_facts! {
     state: KafkaState,
     records: [in 0 NET_IN_ACCEPTS_RECORD = NET_BUF, out 0 NET_OUT_MAX_RECORD = 1600],
 }
-
-/// PIC module ABI entry: one-time process-wide init, before any instance
-/// exists.
-///
-/// # Safety
-/// `syscalls` is a kernel-owned table whose function pointers reach live
-/// kernel routines for the lifetime of the process.
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub unsafe extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// PIC module ABI entry: drain any work queued for this instance without
 /// admitting new input.

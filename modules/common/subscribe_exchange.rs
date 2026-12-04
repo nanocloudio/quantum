@@ -25,11 +25,6 @@
 //! `publish_exchange.rs`, whose mount of the SDK contract it shares. It does
 //! no I/O.
 
-#![allow(
-    dead_code,
-    reason = "shared provider; the module and the host tests each use a subset"
-)]
-
 // The SDK contract is mounted once per crate, by `publish_exchange.rs`
 // (a second mount would be a second set of types); a crate that mounts this
 // file mounts that one beside it, at its root.

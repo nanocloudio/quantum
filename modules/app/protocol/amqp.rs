@@ -6,7 +6,8 @@
 //!
 //! ## Per-step bound
 //!
-//! `RX_QUOTA` records off `in_raw` and `RESP_QUOTA` off `in_responses`.
+//! The module step (`mod.rs`) bounds the drain: `RX_BUDGET` records off
+//! `raw_in` and `RESP_BUDGET` off `responses_in`.
 
 use super::abi::SyscallTable;
 use super::wire;
@@ -41,10 +42,6 @@ const MAX_FSIZE: usize = RASM - 9;
 const ACONNS: usize = 128;
 /// Frame/scratch buffer size (responses, outbound envelopes).
 const OUT_BUF: usize = 8192;
-/// Per-tick drain quotas. Ingress must outrun the router component's 64
-/// records/tick; response encode matches the session side's burst.
-const RX_QUOTA: usize = 64;
-const RESP_QUOTA: usize = 64;
 /// Bytes of conn-id prefix on every client record.
 const CID: usize = 2;
 /// Session envelope prefix shared by every op:

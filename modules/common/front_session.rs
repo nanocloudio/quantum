@@ -26,11 +26,6 @@
 //! [user_props_block][payload]`, the user-property block being
 //! `[count u8]` then per pair `[key_len u16 BE][key][val_len u16 BE][val]`.
 
-#![allow(
-    dead_code,
-    reason = "shared envelope definitions; the module and the host tests each use a subset"
-)]
-
 /// Wire envelope header: `[msg_type u8][len u16 LE]`.
 pub const WIRE_HDR: usize = 3;
 /// Session header after the wire header: `[conn_id u16 LE][proto][pkt_type][flags]`.

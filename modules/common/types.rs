@@ -1,10 +1,5 @@
 //! Shared Quantum types for all fluxor modules.
 
-#![allow(
-    dead_code,
-    reason = "shared types library; individual consumers each use a different subset"
-)]
-
 pub type TenantId = u32;
 pub type StreamHash = u64;
 /// Quantum's session fence: advances on every committed CONNECT and keys

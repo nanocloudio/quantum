@@ -22,12 +22,13 @@ const SLOTS_PER_SHARD: usize = 128;
 /// Checks admitted per step. Matches the standalone drain bound.
 pub const CHECK_BUDGET: u8 = 16;
 
-/// MSG_DEDUP_RESULT verdict byte. `REFUSED` means the check could not be
-/// made — the shard had no room — and is distinct from `NEW`, which
-/// asserts an entry now exists to catch the retry.
+/// MSG_DEDUP_RESULT verdict byte. The wire also reserves `2`, refused:
+/// the check could not be made — the shard had no room — which is
+/// distinct from `NEW`, asserting an entry now exists to catch the retry.
+/// A full shard here evicts the entry closest to expiry instead
+/// (`on_check`), so this module never writes `2`.
 pub const DEDUP_VERDICT_NEW: u8 = 0;
 pub const DEDUP_VERDICT_DUPLICATE: u8 = 1;
-pub const DEDUP_VERDICT_REFUSED: u8 = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -94,6 +95,8 @@ pub struct Dedup {
     /// miss: no entry exists, so the caller must not treat the message
     /// as safely de-duplicated.
     refused: u32,
+    /// Entries dropped by MSG_DEDUP_FORGET (a session started afresh).
+    forgotten: u32,
 }
 
 fn shard_of(key_hash: u64) -> usize {
@@ -113,6 +116,7 @@ pub fn init(d: &mut Dedup) {
     d.phase_updates = 0;
     d.phase_unknown = 0;
     d.refused = 0;
+    d.forgotten = 0;
     for shard in 0..SHARD_COUNT {
         for i in 0..SLOTS_PER_SHARD {
             d.shards[shard][i] = DedupEntry::zero();
@@ -296,6 +300,44 @@ pub fn on_phase(d: &mut Dedup, payload: &[u8]) {
         }
     }
     d.phase_unknown = d.phase_unknown.wrapping_add(1);
+}
+
+/// MSG_DEDUP_FORGET: `[tenant:u32 LE][stream_hash:u64 LE]`. Drops every
+/// entry of the stream and emits nothing; returns how many it dropped.
+///
+/// A stream's keys are `(generation, packet_id)` within it, and a
+/// session that starts afresh restarts its generation at 1, so what the
+/// last incarnation filed would answer DUPLICATE to the new one's first
+/// publishes. Sent by the apply path at that start, ahead of the new
+/// session's first check on the same bus. Entries are spread across the
+/// shards by a hash that includes the generation and packet id, so the
+/// whole table is walked.
+pub fn on_forget(d: &mut Dedup, payload: &[u8]) -> u32 {
+    if payload.len() < wire::DEDUP_FORGET_LEN {
+        return 0;
+    }
+    let tenant = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    let stream_hash = u64::from_le_bytes([
+        payload[4],
+        payload[5],
+        payload[6],
+        payload[7],
+        payload[8],
+        payload[9],
+        payload[10],
+        payload[11],
+    ]);
+    let mut n = 0u32;
+    for shard in 0..SHARD_COUNT {
+        for e in d.shards[shard].iter_mut() {
+            if e.active == 1 && e.tenant == tenant && e.stream_hash == stream_hash {
+                *e = DedupEntry::zero();
+                n += 1;
+            }
+        }
+    }
+    d.forgotten = d.forgotten.wrapping_add(n);
+    n
 }
 
 /// Periodic expiry sweep.

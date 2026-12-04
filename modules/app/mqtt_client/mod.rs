@@ -13,13 +13,40 @@
 //
 // # Channel Wire Protocol (mqtt <-> app)
 //
+// Both directions carry one message per channel record:
+//
 //   [0]        topic_len: u8
 //   [1..N]     topic: [u8; topic_len]
-//   [N..N+32]  EventHeader (32 bytes)
-//   [N+32..]   Event payload
+//   [N..]      payload (opaque; e.g. a 32-byte EventHeader + event body)
 //
-// This module does not parse Event headers. It treats the entire
-// channel payload after the topic as opaque bytes.
+// This module does not parse the payload. On app_in, topic_len must be
+// non-zero and the payload non-empty; on app_out, the topic is the one the
+// message was published on.
+//
+// # Topic prefix (`topic_prefix`, provisionable)
+//
+// With `topic_prefix` empty (the default) every topic is absolute and used
+// verbatim, as before. With it set, every topic the graph names or sees is
+// RELATIVE to it, so the application never knows its namespace:
+//
+// - the SUBSCRIBE filters are `topic_prefix + subscribe_topic` (and
+//   `topic_prefix + subscribe_topic2`); a subscribe topic may hold wildcards
+//   but must not start with `/`;
+// - an app_in frame's topic is relative: it is published on
+//   `topic_prefix + topic`. A relative topic holding `#` or `+`, or starting
+//   with `/`, is refused (dropped and logged, throttled);
+// - an app_out frame's topic is the received topic with the prefix stripped;
+//   a message whose topic is not under the prefix is dropped (and logged,
+//   throttled), so the application only ever sees relative topics.
+//
+// The prefix is concatenated as is: give it its trailing `/`. It must hold
+// no `#` or `+`, fit MAX_TOPIC_PREFIX_LEN bytes, and leave the SUBSCRIBE
+// packet within the TX buffer; otherwise the module refuses to construct.
+//
+// `publish_retain` (default 0) sets the RETAIN flag on every PUBLISH. The
+// app_in frame has no flag byte, so retain is per instance, not per message.
+// Retained messages the broker holds arrive on app_out after SUBSCRIBE like
+// any other (the RETAIN bit of a received PUBLISH is not surfaced).
 //
 // # State Machine
 //
@@ -38,11 +65,6 @@
 // - DISCONNECT (0xE0): 2 bytes (not used — we send CMD_CLOSE)
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    unused_imports,
-    reason = "PIC build path-mounts modules/sdk/* via include!/mod, so each module's compile sees the full ABI surface; consumers use a subset"
-)]
 
 use core::ffi::c_void;
 
@@ -73,11 +95,20 @@ use abi::contracts::net::net_proto::{
 };
 
 #[path = "../../common/authority.rs"]
-mod authority;
+pub mod authority;
 use authority::{Authority, PORT_MQTT};
 
+/// `topic_prefix` rules and the SUBSCRIBE / PUBLISH packets on prefixed
+/// topics; host-tested (`tests/harness/src/mqtt_topic_tests.rs`).
+pub mod mqtt_topic {
+    include!("../../common/cores/mqtt_topic_core.rs");
+}
+
 // Buffer sizes
-const TX_BUF_SIZE: usize = 256;
+/// One outbound MQTT packet. 256 bytes held any app frame (<= CHAN_BUF_SIZE)
+/// as a PUBLISH; the extra MAX_TOPIC_PREFIX_LEN keeps that true with the
+/// longest topic prefix in front of its topic.
+const TX_BUF_SIZE: usize = 256 + MAX_TOPIC_PREFIX_LEN;
 /// Reassembly buffer. Sized to hold a full MAX_DATA_FRAGMENT (1460) TCP segment
 /// plus headroom, because TCP legitimately coalesces several small MQTT packets
 /// into one fragment — failing on those would reconnect on valid traffic.
@@ -88,6 +119,10 @@ const NET_BUF_SIZE: usize = 1600; // > one TCP MSS (~1460) so a full segment fit
 // Param layout sizes
 const MAX_CLIENT_ID_LEN: usize = 32;
 const MAX_TOPIC_LEN: usize = 96;
+/// Longest `topic_prefix` (`t/<16 hex>/devices/<name>/` with a 63-byte
+/// Kubernetes name is 91 bytes). A provisioned `str` may be up to 255 bytes;
+/// a longer prefix than this is refused at construct, not truncated.
+const MAX_TOPIC_PREFIX_LEN: usize = 128;
 
 // Timeouts
 const CONNECT_TIMEOUT_MS: u64 = 10000;
@@ -97,12 +132,15 @@ const SUBACK_TIMEOUT_MS: u64 = 10000;
 // Reconnect backoff
 const BACKOFF_INIT_MS: u64 = 5000;
 const BACKOFF_MAX_MS: u64 = 60000;
+/// The redial after a connect answered `RETRY`: the provider is not ready
+/// yet (a client identity still being certified) and says to ask again, so
+/// the backoff is not grown; the answer that will succeed comes soon after
+/// the provider is ready.
+const RETRY_REDIAL_MS: u64 = 1000;
 
 // MQTT packet types (high nibble of first byte)
 const MQTT_CONNECT: u8 = 0x10;
 const MQTT_CONNACK: u8 = 0x20;
-const MQTT_PUBLISH: u8 = 0x30;
-const MQTT_SUBSCRIBE: u8 = 0x82;
 const MQTT_SUBACK: u8 = 0x90;
 const MQTT_PINGREQ: u8 = 0xC0;
 const MQTT_PINGRESP: u8 = 0xD0;
@@ -112,13 +150,12 @@ const MQTT_PINGRESP: u8 = 0xD0;
 // ============================================================================
 
 mod params_def {
-    use super::p_u16;
-    use super::p_u32;
     use super::p_u8;
     use super::ptr_copy;
     use super::MqttState;
     use super::MAX_CLIENT_ID_LEN;
     use super::MAX_TOPIC_LEN;
+    use super::MAX_TOPIC_PREFIX_LEN;
 
     fluxor_rt::define_params! {
         MqttState;
@@ -174,6 +211,30 @@ mod params_def {
                     ptr_copy(s.subscribe_topic2.as_mut_ptr(), d, n);
                 }
             };
+
+        // Prefix every topic is relative to (see the module header), e.g.
+        // `t/0123456789abcdef/devices/sensor-1/`; per board, so typically
+        // `${provision:mqtt.topic_prefix}`. Empty: topics are absolute.
+        // Never truncated: an oversize value is flagged and refused at
+        // construct.
+        9, topic_prefix, str, 0, max MAX_TOPIC_PREFIX_LEN
+            => |s, d, len| {
+                if len > MAX_TOPIC_PREFIX_LEN {
+                    s.topic_prefix_oversize = 1;
+                    s.topic_prefix_len = 0;
+                } else {
+                    s.topic_prefix_oversize = 0;
+                    s.topic_prefix_len = len as u8;
+                    if len > 0 {
+                        ptr_copy(s.topic_prefix.as_mut_ptr(), d, len);
+                    }
+                }
+            };
+
+        // 1: every PUBLISH carries the RETAIN flag (the broker keeps the
+        // last message per topic for later subscribers). 0: none does.
+        10, publish_retain, u8, 0, range 0..=1
+            => |s, d, len| { s.publish_retain = p_u8(d, len, 0, 0); };
     }
 }
 
@@ -216,6 +277,15 @@ struct MqttState {
     subscribe_topic_len: u8,
     subscribe_topic2_len: u8,
     publish_topic_len: u8,
+    /// Bytes of `topic_prefix`; 0 = topics are absolute.
+    topic_prefix_len: u8,
+    /// 1 when the `topic_prefix` param exceeded MAX_TOPIC_PREFIX_LEN.
+    topic_prefix_oversize: u8,
+    /// 1 = PUBLISH with the RETAIN flag.
+    publish_retain: u8,
+    /// Messages refused for their topic (bad relative topic, not under the
+    /// prefix, too large); throttles the log to the 1st and every 256th.
+    topic_refusals: u16,
     /// The connection identifier, as the net contract carries it: `u16` little
     /// endian, in both directions. It was a `u8` here, which meant every
     /// `CMD_SEND` wrote a one-byte id where the platform reads two — so the
@@ -232,6 +302,8 @@ struct MqttState {
     // State machine
     phase: MqttPhase,
     retry_count: u8,
+    /// 1 while connects are answered `RETRY`: said once, not per redial.
+    deferred: u8,
     packet_id: u16,
 
     // Timing
@@ -259,6 +331,7 @@ struct MqttState {
     subscribe_topic: [u8; MAX_TOPIC_LEN],
     subscribe_topic2: [u8; MAX_TOPIC_LEN],
     publish_topic: [u8; MAX_TOPIC_LEN],
+    topic_prefix: [u8; MAX_TOPIC_PREFIX_LEN],
 
     // Buffers
     tx_buf: [u8; TX_BUF_SIZE],
@@ -347,6 +420,16 @@ unsafe fn write_mqtt_string(buf: *mut u8, s: *const u8, len: usize) -> usize {
     2 + len
 }
 
+/// Count a message refused for its topic; true when this one should be
+/// logged (the first, then every 256th), so a misbehaving peer or
+/// application cannot flood the log.
+#[inline(always)]
+fn note_topic_refusal(s: &mut MqttState) -> bool {
+    let log = s.topic_refusals & 0xFF == 0;
+    s.topic_refusals = s.topic_refusals.wrapping_add(1);
+    log
+}
+
 // ============================================================================
 // MQTT Packet Builders
 // ============================================================================
@@ -389,89 +472,37 @@ unsafe fn build_connect(s: &mut MqttState) -> usize {
     offset
 }
 
-/// Build SUBSCRIBE packet in tx_buf. Returns total packet length.
+/// Build SUBSCRIBE packet in tx_buf: one filter per configured subscribe
+/// topic, each `topic_prefix ++ topic` (the prefix is empty unless
+/// configured). Returns total packet length; module_new refused a
+/// configuration whose packet would not fit tx_buf.
 unsafe fn build_subscribe(s: &mut MqttState) -> usize {
-    let buf = s.tx_buf.as_mut_ptr();
-
-    // Variable header: packet_id (2 bytes)
-    // Payload: one or two (topic string + QoS byte) filter entries.
-    let topic_len = s.subscribe_topic_len as usize;
-    let topic2_len = s.subscribe_topic2_len as usize;
-    let mut remaining = 2 + 2 + topic_len + 1; // packet_id + filter1 (string + qos)
-    if topic2_len > 0 {
-        remaining += 2 + topic2_len + 1; // filter2 (string + qos)
-    }
-
-    let mut offset = 0;
-    // Fixed header
-    *buf.add(offset) = MQTT_SUBSCRIBE;
-    offset += 1;
-    offset += encode_remaining_length(buf.add(offset), remaining);
-
-    // Variable header: packet ID
     s.packet_id = s.packet_id.wrapping_add(1);
     if s.packet_id == 0 {
         s.packet_id = 1;
     }
-    *buf.add(offset) = (s.packet_id >> 8) as u8;
-    *buf.add(offset + 1) = (s.packet_id & 0xFF) as u8;
-    offset += 2;
-
-    // Payload: filter 1 (topic + QoS 0)
-    offset += write_mqtt_string(buf.add(offset), s.subscribe_topic.as_ptr(), topic_len);
-    *buf.add(offset) = 0; // QoS 0
-    offset += 1;
-
-    // Payload: filter 2 (optional broadcast/presence topic)
-    if topic2_len > 0 {
-        offset += write_mqtt_string(buf.add(offset), s.subscribe_topic2.as_ptr(), topic2_len);
-        *buf.add(offset) = 0; // QoS 0
-        offset += 1;
-    }
-
-    offset
+    mqtt_topic::write_subscribe(
+        &mut s.tx_buf,
+        s.packet_id,
+        &s.topic_prefix[..s.topic_prefix_len as usize],
+        &s.subscribe_topic[..s.subscribe_topic_len as usize],
+        &s.subscribe_topic2[..s.subscribe_topic2_len as usize],
+    )
 }
 
-/// Build PUBLISH packet in tx_buf. topic and payload come from chan_buf framing.
+/// Build a QoS 0 PUBLISH in tx_buf from the app frame in chan_buf
+/// (`[topic_len][topic][payload]`, `msg_len` bytes, already validated), on
+/// topic `topic_prefix ++ topic`, with RETAIN as `publish_retain` says.
 /// Returns total packet length, or 0 if it won't fit.
-unsafe fn build_publish(
-    buf: *mut u8,
-    buf_size: usize,
-    topic: *const u8,
-    topic_len: usize,
-    payload: *const u8,
-    payload_len: usize,
-) -> usize {
-    // QoS 0 PUBLISH: no packet ID
-    let remaining = 2 + topic_len + payload_len;
-
-    // Estimate total: 1 (type) + 1-4 (remaining len) + remaining
-    let rl_bytes = if remaining < 128 {
-        1
-    } else if remaining < 16384 {
-        2
-    } else {
-        3
-    };
-    let total = 1 + rl_bytes + remaining;
-    if total > buf_size {
-        return 0;
-    }
-
-    let mut offset = 0;
-    // Fixed header: PUBLISH, QoS 0, no DUP, no retain
-    *buf.add(offset) = MQTT_PUBLISH;
-    offset += 1;
-    offset += encode_remaining_length(buf.add(offset), remaining);
-
-    // Variable header: topic
-    offset += write_mqtt_string(buf.add(offset), topic, topic_len);
-
-    // Payload
-    ptr_copy(buf.add(offset), payload, payload_len);
-    offset += payload_len;
-
-    offset
+unsafe fn build_publish(s: &mut MqttState, msg_len: usize) -> usize {
+    let topic_len = s.chan_buf[0] as usize;
+    mqtt_topic::write_publish(
+        &mut s.tx_buf,
+        &s.topic_prefix[..s.topic_prefix_len as usize],
+        &s.chan_buf[1..1 + topic_len],
+        &s.chan_buf[1 + topic_len..msg_len],
+        s.publish_retain != 0,
+    )
 }
 
 /// Build PINGREQ packet (always 2 bytes).
@@ -605,7 +636,7 @@ unsafe fn process_rx_packet(s: &mut MqttState) -> usize {
     let var_start = 1 + rl_bytes;
 
     match pkt_type {
-        0x20 => {
+        MQTT_CONNACK => {
             // CONNACK: [session_present, return_code]
             if rem_len >= 2 {
                 let rc = *buf.add(var_start + 1);
@@ -620,7 +651,7 @@ unsafe fn process_rx_packet(s: &mut MqttState) -> usize {
                 }
             }
         }
-        0x90 => {
+        MQTT_SUBACK => {
             // SUBACK: [packet_id(2), return_code...]
             if rem_len >= 3 {
                 let granted_qos = *buf.add(var_start + 2);
@@ -650,9 +681,30 @@ unsafe fn process_rx_packet(s: &mut MqttState) -> usize {
                     let payload_start = topic_start + topic_len;
                     let payload_len = rem_len - 2 - topic_len;
 
+                    // With a prefix, deliver the topic relative to it; a
+                    // topic outside it is not this board's and is dropped.
+                    let mut topic_start = topic_start;
+                    let mut topic_len = topic_len;
+                    let mut deliver = true;
+                    let prefix_len = s.topic_prefix_len as usize;
+                    if prefix_len > 0 {
+                        let t = core::slice::from_raw_parts(buf.add(topic_start), topic_len);
+                        if let Some(rel) =
+                            mqtt_topic::strip_prefix(t, &s.topic_prefix[..prefix_len])
+                        {
+                            topic_start += prefix_len;
+                            topic_len = rel.len();
+                        } else {
+                            deliver = false;
+                            if note_topic_refusal(s) {
+                                log_err(s, b"[mqtt] dropped a message outside topic_prefix");
+                            }
+                        }
+                    }
+
                     // Write framed message to out_chan:
                     //   [topic_len:u8][topic][payload]
-                    if s.app_out_chan >= 0 && topic_len <= 255 {
+                    if deliver && s.app_out_chan >= 0 && topic_len <= 255 {
                         let total_frame = 1 + topic_len + payload_len;
                         if total_frame <= CHAN_BUF_SIZE {
                             let cb = s.chan_buf.as_mut_ptr();
@@ -672,7 +724,7 @@ unsafe fn process_rx_packet(s: &mut MqttState) -> usize {
             }
             s.last_activity_ms = millis(s);
         }
-        0xD0 => {
+        MQTT_PINGRESP => {
             // PINGRESP — just note activity
             s.last_activity_ms = millis(s);
         }
@@ -829,22 +881,28 @@ unsafe fn handle_tx_from_channel(s: &mut MqttState) {
     }
 
     let topic_ptr = cb.add(1);
-    let payload_ptr = cb.add(1 + topic_len);
-    let payload_len = msg_len - 1 - topic_len;
 
-    // Build full topic: publish_topic_prefix + topic_from_channel
-    // The channel provides the full topic, so we publish as-is.
-    let pkt_len = build_publish(
-        s.tx_buf.as_mut_ptr(),
-        TX_BUF_SIZE,
-        topic_ptr,
-        topic_len,
-        payload_ptr,
-        payload_len,
-    );
+    // The topic is `topic_prefix ++ the frame's topic`. Without a prefix the
+    // frame's topic is absolute and published as-is; with one it is
+    // relative and must not escape or widen the prefix.
+    let prefix_len = s.topic_prefix_len as usize;
+    if prefix_len > 0
+        && !mqtt_topic::relative_publish_topic_ok(core::slice::from_raw_parts(topic_ptr, topic_len))
+    {
+        if note_topic_refusal(s) {
+            log_err(
+                s,
+                b"[mqtt] refused a publish: relative topic holds # or + or starts with /",
+            );
+        }
+        return;
+    }
+    let pkt_len = build_publish(s, msg_len);
 
     if pkt_len > 0 {
         start_send(s, pkt_len);
+    } else if note_topic_refusal(s) {
+        log_err(s, b"[mqtt] refused a publish: packet exceeds the TX buffer");
     }
 }
 
@@ -892,6 +950,56 @@ unsafe fn check_net_health(s: &mut MqttState) {
 // ============================================================================
 
 unsafe fn enter_reconnect(s: &mut MqttState) {
+    enter_reconnect_after(s, None);
+}
+
+/// Answers to a dial this client gave up on (timed out, or left for a
+/// redial) still arrive while it waits to dial again. Each is taken off
+/// `net_in` here, so the next dial reads its own answer and never an
+/// earlier one's: a late `MSG_CONNECTED` of this client's is closed — an
+/// unclaimed session would hold the provider's slot — and anything else of
+/// a connection no longer held is dropped.
+unsafe fn drain_abandoned(s: &mut MqttState) {
+    if s.net_in_chan < 0 {
+        return;
+    }
+    let sys = &*s.syscalls;
+    loop {
+        let poll = (sys.channel_poll)(s.net_in_chan, POLL_IN);
+        if poll <= 0 || ((poll as u32) & POLL_IN) == 0 {
+            return;
+        }
+        let nbuf = s.net_buf.as_mut_ptr();
+        let (msg_type, payload_len) = net_read_frame(sys, s.net_in_chan, nbuf, NET_BUF_SIZE);
+        if msg_type == 0 {
+            return;
+        }
+        if msg_type != NET_MSG_CONNECTED || s.net_out_chan < 0 {
+            continue;
+        }
+        let pl = core::slice::from_raw_parts(nbuf.add(NET_FRAME_HDR) as *const u8, payload_len);
+        let Some(c) = connected_parts(pl) else {
+            continue;
+        };
+        if c.requester_tag != REQUESTER_TAG_NONE && c.requester_tag != dev_requester_tag(sys) {
+            continue;
+        }
+        let close = c.conn_id.to_le_bytes();
+        net_write_frame(
+            sys,
+            s.net_out_chan,
+            NET_CMD_CLOSE,
+            close.as_ptr(),
+            2,
+            s.net_buf.as_mut_ptr(),
+            NET_BUF_SIZE,
+        );
+    }
+}
+
+/// Leave the connection and wait to dial again: after `delay`, or the
+/// backoff, which then grows.
+unsafe fn enter_reconnect_after(s: &mut MqttState, delay: Option<u64>) {
     // Send CMD_CLOSE for current connection (presence, not conn_id != 0).
     if s.conn_present != 0 && s.net_out_chan >= 0 {
         let sys = &*s.syscalls;
@@ -914,8 +1022,13 @@ unsafe fn enter_reconnect(s: &mut MqttState) {
     s.tx_len = 0;
     s.tx_sent = 0;
 
-    // Calculate backoff
     let now = millis(s);
+    if let Some(ms) = delay {
+        s.reconnect_at_ms = now.wrapping_add(ms);
+        s.phase = MqttPhase::Reconnect;
+        return;
+    }
+    // Calculate backoff
     s.reconnect_at_ms = now.wrapping_add(s.backoff_ms);
     log_msg(s, b"[mqtt] reconnecting");
 
@@ -933,16 +1046,6 @@ fluxor_rt::module_facts! {
     state: MqttState,
     records: [in 0 NET_IN_ACCEPTS_RECORD = NET_BUF_SIZE, out 0 NET_OUT_MAX_RECORD = NET_BUF_SIZE],
 }
-
-/// PIC module ABI entry: one-time process-wide init, before any instance
-/// exists.
-///
-/// # Safety
-/// `syscalls` is a kernel-owned table whose function pointers reach live
-/// kernel routines for the lifetime of the process.
-#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
-#[link_section = ".text.module_init"]
-pub unsafe extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// PIC module ABI entry: construct module state in `state` (kernel-allocated
 /// from the manifest-declared `state_size`).
@@ -1021,6 +1124,49 @@ pub unsafe extern "C" fn module_new(
                 b"[mqtt] refusing to construct: authority (host[:port]) is required",
             );
             return -10;
+        }
+
+        if s.topic_prefix_oversize != 0 {
+            log_err(
+                s,
+                b"[mqtt] refusing to construct: topic_prefix exceeds 128 bytes",
+            );
+            return -11;
+        }
+        if s.topic_prefix_len > 0 {
+            let prefix = &s.topic_prefix[..s.topic_prefix_len as usize];
+            if !mqtt_topic::prefix_ok(prefix) {
+                log_err(
+                    s,
+                    b"[mqtt] refusing to construct: topic_prefix holds # or +",
+                );
+                return -11;
+            }
+            let t1 = &s.subscribe_topic[..s.subscribe_topic_len as usize];
+            let t2 = &s.subscribe_topic2[..s.subscribe_topic2_len as usize];
+            if !mqtt_topic::relative_subscribe_topic_ok(t1)
+                || !mqtt_topic::relative_subscribe_topic_ok(t2)
+            {
+                log_err(
+                    s,
+                    b"[mqtt] refusing to construct: a subscribe topic relative to topic_prefix starts with /",
+                );
+                return -11;
+            }
+        }
+        if s.subscribe_topic_len > 0 {
+            let len = mqtt_topic::subscribe_packet_len(
+                s.topic_prefix_len as usize,
+                s.subscribe_topic_len as usize,
+                s.subscribe_topic2_len as usize,
+            );
+            if len > TX_BUF_SIZE {
+                log_err(
+                    s,
+                    b"[mqtt] refusing to construct: topic_prefix + subscribe topics exceed the TX buffer",
+                );
+                return -11;
+            }
         }
 
         0
@@ -1119,6 +1265,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                             }
                             s.conn_id = c.conn_id;
                             s.conn_present = 1;
+                            s.deferred = 0;
                             log_msg(s, b"[mqtt] tcp connected");
                             s.phase = MqttPhase::MqttConnect;
                             continue;
@@ -1126,11 +1273,21 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         if msg_type == NET_MSG_ERROR {
                             // A connect failure names its requester; ignore
                             // another consumer's.
-                            if error_parts(pl).is_some_and(|(_, _, etag)| {
+                            let ours = error_parts(pl).filter(|&(_, _, etag)| {
                                 etag == REQUESTER_TAG_NONE || etag == dev_requester_tag(sys)
-                            }) {
-                                log_err(s, b"[mqtt] connect rejected");
-                                enter_reconnect(s);
+                            });
+                            if let Some((_, answer, _)) = ours {
+                                if i32::from(answer) == abi::answer::RETRY {
+                                    if s.deferred == 0 {
+                                        s.deferred = 1;
+                                        log_msg(s, b"[mqtt] connect deferred: the provider is not ready; redialling each second");
+                                    }
+                                    enter_reconnect_after(s, Some(RETRY_REDIAL_MS));
+                                } else {
+                                    s.deferred = 0;
+                                    log_err(s, b"[mqtt] connect rejected");
+                                    enter_reconnect(s);
+                                }
                             }
                             return StepReturn::Continue;
                         }
@@ -1243,6 +1400,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 }
 
                 MqttPhase::Reconnect => {
+                    drain_abandoned(s);
                     // Wait for backoff to elapse
                     let now = dev_millis(sys);
                     if now.wrapping_sub(s.reconnect_at_ms) < 0x8000_0000_0000_0000 {

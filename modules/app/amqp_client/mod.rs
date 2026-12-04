@@ -15,12 +15,6 @@
 //!         `pass`, `vhost`.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other quantum modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -46,7 +40,7 @@ use abi::contracts::net::net_proto::{
 };
 
 #[path = "../../common/authority.rs"]
-mod authority;
+pub mod authority;
 use authority::{Authority, PORT_AMQP};
 
 /// True when a `net_proto` frame's leading `[conn_id: u16 LE]` names
@@ -150,16 +144,6 @@ fluxor_rt::module_facts! {
     state: AmqpState,
     records: [in 0 NET_IN_ACCEPTS_RECORD = NET_BUF, out 0 NET_OUT_MAX_RECORD = 1600],
 }
-
-/// PIC module ABI entry: one-time process-wide init, before any instance
-/// exists.
-///
-/// # Safety
-/// `syscalls` is a kernel-owned table whose function pointers reach live
-/// kernel routines for the lifetime of the process.
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub unsafe extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// PIC module ABI entry: drain any work queued for this instance without
 /// admitting new input.

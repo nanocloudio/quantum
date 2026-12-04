@@ -50,8 +50,8 @@ state. The invariants live where the state lives: for example
 `sessions::commit_connect` owns the session-epoch bump (the fencing
 token every in-flight round-trip validates against),
 `sessions::next_sub_packet_id` wraps to 1 because MQTT reserves
-packet id 0, `sessions::keepalive_expired` applies the 1.5× grace of
-MQTT 3.1.1, and `consumers::consumer_ack` owns the contiguous
+packet id 0, the anchor core's `keepalive_expired` applies the 1.5×
+grace of MQTT 3.1.1, and `consumers::consumer_ack` owns the contiguous
 delivery-tag range that makes single acks, `multiple` acks and the
 `dt == 0` "ack everything" idiom exact.
 

@@ -24,7 +24,7 @@ use super::hold;
 use super::wire;
 
 /// The queue's storage: chunked envelopes, per-session FIFOs.
-mod queue {
+pub mod queue {
     include!("../../common/cores/offline_queue_core.rs");
 }
 
@@ -133,11 +133,6 @@ pub fn on_reconnect(payload: &[u8]) -> hold::Owed {
             0
         },
     }
-}
-
-/// Envelopes queued for `session`.
-pub fn queued(o: &Offline, session: u32) -> u32 {
-    o.q.queued(session)
 }
 
 /// Emit `session`'s queued envelopes oldest first while `left` allows

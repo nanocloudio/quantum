@@ -476,9 +476,9 @@ pub fn oldest_needed_raft_index(s: &Store, partition: u16) -> Option<u64> {
             // No anchor covers it — cannot prove anything is expendable,
             // so claim everything. Fail closed: a floor guessed too high
             // deletes entries a consumer can still ask for.
-            Err(()) => return Some(0),
-            Ok(None) => continue,
-            Ok(Some(idx)) => idx,
+            super::kafka_log::Needed::Unlocated => return Some(0),
+            super::kafka_log::Needed::Nothing => continue,
+            super::kafka_log::Needed::From(idx) => idx,
         };
         lowest = Some(match lowest {
             Some(cur) if cur <= idx => cur,

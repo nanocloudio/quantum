@@ -51,32 +51,83 @@ max_inline_lines    = 80
 
 # Per-file exemptions live as [[ci.hygiene.exemption]] tables. None today.
 
-# Crate-root `#![allow(dead_code)]` on the PIC modules.
-#
-# A module mounts the shared cores under modules/common/ whole and uses a
-# subset of each; the `[[variant]]` features likewise compile different
-# subsets of one source. That is a property of how a module is built, not
-# of any one module.
-[[ci.hygiene.allow_crate_root]]
-prefix = "modules/app/"
-reason = """A PIC module mounts the shared cores under modules/common/ whole and uses a subset of each, and its variants compile different subsets of one source."""
+# A crate-root (or module-level) `#![allow(...)]` / `#![expect(...)]` is
+# banned. Each row below names the exact files and lints where one is
+# permitted, and why: a `(file, lint)` pair no row names fails, and so does a
+# named pair no file carries any more.
 
-# The same shape one layer in: `wire.rs`, `types.rs` and `authority.rs` are
-# single definitions `#[path]`-mounted into every consumer, and each consumer
-# uses a different subset of the constants and codecs. An `#[expect]` per item
-# cannot work — an item unused by one module is used by the next, and
-# `#[expect]` is an error wherever the lint does not fire.
 [[ci.hygiene.allow_crate_root]]
-prefix = "modules/common/"
-reason = """Shared definitions #[path]-mounted into every consumer; each uses a different subset, so no item is dead in all of them and none can carry #[expect]."""
+files = [
+    "tests/harness/mods/app_modules/tests/ack_overwrite.rs",
+    "tests/harness/mods/app_modules/tests/co_located_workers.rs",
+    "tests/harness/mods/app_modules/tests/dedup_fresh_session.rs",
+    "tests/harness/mods/app_modules/tests/failed_proposal_release.rs",
+    "tests/harness/mods/app_modules/tests/handoff_deferred_answer.rs",
+    "tests/harness/mods/app_modules/tests/kafka_response_order.rs",
+    "tests/harness/mods/app_modules/tests/mqtt_client_redial.rs",
+    "tests/harness/mods/app_modules/tests/response_hold.rs",
+]
+lints = ["dead_code"]
+reason = """Host module tests mount a PIC module's sources and the fluxor SDK whole \
+against a mock SyscallTable; each test drives a subset of that surface, and \
+the rest is the module's."""
 
-# Host module tests: a PIC module's sources and the fluxor SDK mounted
-# verbatim (include!/#[path]) against a mock syscall table. The mounted
-# items live in modules/** and target/fluxor/**, the test drives a subset of
-# them, and the module's entry points are unsafe by its ABI.
 [[ci.hygiene.allow_crate_root]]
-prefix = "tests/harness/mods/app_modules/tests/"
-reason = """Host module tests mount PIC module sources and the fluxor SDK wholesale against a mock SyscallTable; the unused and unsafe items are the mounted module's, not this file's, so there is no item here to carry #[expect]."""
+files = [
+    "tests/harness/mods/app_modules/tests/ack_overwrite.rs",
+    "tests/harness/mods/app_modules/tests/co_located_workers.rs",
+    "tests/harness/mods/app_modules/tests/dedup_fresh_session.rs",
+    "tests/harness/mods/app_modules/tests/failed_proposal_release.rs",
+    "tests/harness/mods/app_modules/tests/handoff_deferred_answer.rs",
+    "tests/harness/mods/app_modules/tests/kafka_response_order.rs",
+    "tests/harness/mods/app_modules/tests/mqtt_client_redial.rs",
+    "tests/harness/mods/app_modules/tests/response_hold.rs",
+]
+lints = ["unsafe_code"]
+reason = """The mounted module's entry points and tables are unsafe by its ABI (raw state \
+and syscall pointers, tables allocated zeroed as the loader does); the tests \
+call them against a mock SyscallTable."""
+
+[[ci.hygiene.allow_crate_root]]
+files = [
+    "tests/harness/mods/app_modules/tests/ack_overwrite.rs",
+    "tests/harness/mods/app_modules/tests/co_located_workers.rs",
+    "tests/harness/mods/app_modules/tests/dedup_fresh_session.rs",
+    "tests/harness/mods/app_modules/tests/failed_proposal_release.rs",
+    "tests/harness/mods/app_modules/tests/handoff_deferred_answer.rs",
+    "tests/harness/mods/app_modules/tests/kafka_response_order.rs",
+    "tests/harness/mods/app_modules/tests/mqtt_client_redial.rs",
+    "tests/harness/mods/app_modules/tests/response_hold.rs",
+]
+lints = ["clippy::all", "clippy::pedantic", "clippy::allow_attributes", "clippy::allow_attributes_without_reason"]
+reason = """The tests compile no_std PIC module sources verbatim into a host crate. Those \
+sources are linted as modules by the clippy (modules) phase, with their own \
+allow discipline, which this crate cannot rewrite and must not second-guess."""
+
+[[ci.hygiene.allow_crate_root]]
+files = [
+    "tests/harness/mods/app_modules/tests/co_located_workers.rs",
+    "tests/harness/mods/app_modules/tests/dedup_fresh_session.rs",
+    "tests/harness/mods/app_modules/tests/failed_proposal_release.rs",
+    "tests/harness/mods/app_modules/tests/handoff_deferred_answer.rs",
+    "tests/harness/mods/app_modules/tests/kafka_response_order.rs",
+    "tests/harness/mods/app_modules/tests/mqtt_client_redial.rs",
+    "tests/harness/mods/app_modules/tests/response_hold.rs",
+]
+lints = ["clippy::expect_used"]
+reason = """A sequence that finds no slot where it needs one, or a mounted source not as \
+it must be, fails the test: that is what expect states."""
+
+[[ci.hygiene.allow_crate_root]]
+files = [
+    "tests/harness/mods/app_modules/tests/dedup_fresh_session.rs",
+    "tests/harness/mods/app_modules/tests/handoff_deferred_answer.rs",
+    "tests/harness/mods/app_modules/tests/kafka_response_order.rs",
+    "tests/harness/mods/app_modules/tests/response_hold.rs",
+]
+lints = ["clippy::panic"]
+reason = """A sequence whose codec, table or mounted source is not as it must be fails the \
+test by panicking with what it found."""
 
 [ci.test]
 # Shadow-checkout hard-fail guard:

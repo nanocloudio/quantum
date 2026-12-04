@@ -175,12 +175,14 @@ impl AmqpConsumer {
     }
 }
 
+#[cfg(feature = "kafka")]
 fn group_find_idx(s: &Consumers, name: &[u8]) -> Option<usize> {
     (0..KGROUPS).find(|&i| {
         s.groups[i].active == 1 && &s.groups[i].name[..s.groups[i].name_len as usize] == name
     })
 }
 
+#[cfg(feature = "kafka")]
 fn group_find_or_create_idx(s: &mut Consumers, name: &[u8]) -> Option<usize> {
     if name.is_empty() || name.len() > KG_NAME {
         return None;
@@ -201,6 +203,7 @@ fn group_find_or_create_idx(s: &mut Consumers, name: &[u8]) -> Option<usize> {
     None
 }
 
+#[cfg(feature = "kafka")]
 fn member_idx(g: &KGroup, id: &[u8]) -> Option<usize> {
     (0..KGROUP_MEMBERS).find(|&i| {
         g.members[i].active == 1 && &g.members[i].id[..g.members[i].id_len as usize] == id
@@ -212,6 +215,7 @@ fn leader_idx(g: &KGroup) -> Option<usize> {
     (0..KGROUP_MEMBERS).find(|&i| g.members[i].active == 1)
 }
 
+#[cfg(feature = "kafka")]
 pub fn offset_store(s: &mut Consumers, group: &[u8], topic: &[u8], partition: u16, offset: i64) {
     if group.len() > KG_NAME || topic.len() > KAFKA_MAX_TOPIC {
         return;
@@ -242,6 +246,7 @@ pub fn offset_store(s: &mut Consumers, group: &[u8], topic: &[u8], partition: u1
     }
 }
 
+#[cfg(feature = "kafka")]
 pub fn offset_get(s: &Consumers, group: &[u8], topic: &[u8], partition: u16) -> i64 {
     for i in 0..KOFFSETS {
         let o = &s.offsets[i];
@@ -278,10 +283,12 @@ pub fn init(s: &mut Consumers) {
 
 // ── Groups ──────────────────────────────────────────────────────────
 
+#[cfg(feature = "kafka")]
 pub fn group_find(s: &Consumers, name: &[u8]) -> Option<usize> {
     group_find_idx(s, name)
 }
 
+#[cfg(feature = "kafka")]
 pub fn group_find_or_create(s: &mut Consumers, name: &[u8]) -> Option<usize> {
     group_find_or_create_idx(s, name)
 }
@@ -300,6 +307,7 @@ pub fn group_find_or_create(s: &mut Consumers, name: &[u8]) -> Option<usize> {
 /// join from reusing a generation a zombie may still hold.
 ///
 /// Returns false only when the group table is full.
+#[cfg(feature = "kafka")]
 pub fn group_generation_raise(s: &mut Consumers, name: &[u8], generation: i32) -> bool {
     let Some(gi) = group_find_or_create_idx(s, name) else {
         return false;
@@ -312,6 +320,7 @@ pub fn group_generation_raise(s: &mut Consumers, name: &[u8], generation: i32) -
 
 /// A group's `(name, generation)` if the slot is live, for the
 /// reconciliation sweep that replicates generations.
+#[cfg(feature = "kafka")]
 pub fn group_snapshot(s: &Consumers, gi: usize, dst: &mut [u8]) -> Option<(usize, i32)> {
     if gi >= KGROUPS || s.groups[gi].active == 0 {
         return None;
@@ -324,6 +333,7 @@ pub fn group_snapshot(s: &Consumers, gi: usize, dst: &mut [u8]) -> Option<(usize
     Some((n, s.groups[gi].generation))
 }
 
+#[cfg(feature = "kafka")]
 pub fn group_generation(s: &Consumers, gi: usize) -> i32 {
     if gi < KGROUPS {
         s.groups[gi].generation
@@ -332,6 +342,7 @@ pub fn group_generation(s: &Consumers, gi: usize) -> i32 {
     }
 }
 
+#[cfg(feature = "kafka")]
 pub fn group_leader(s: &Consumers, gi: usize) -> Option<usize> {
     if gi < KGROUPS {
         leader_idx(&s.groups[gi])
@@ -340,6 +351,7 @@ pub fn group_leader(s: &Consumers, gi: usize) -> Option<usize> {
     }
 }
 
+#[cfg(feature = "kafka")]
 pub fn member_find(s: &Consumers, gi: usize, id: &[u8]) -> Option<usize> {
     if gi < KGROUPS {
         member_idx(&s.groups[gi], id)
@@ -348,11 +360,13 @@ pub fn member_find(s: &Consumers, gi: usize, id: &[u8]) -> Option<usize> {
     }
 }
 
+#[cfg(feature = "kafka")]
 pub fn member_active(s: &Consumers, gi: usize, mi: usize) -> bool {
     gi < KGROUPS && mi < KGROUP_MEMBERS && s.groups[gi].members[mi].active == 1
 }
 
 /// Copy the group's protocol name out. Returns its length.
+#[cfg(feature = "kafka")]
 pub fn group_proto_into(s: &Consumers, gi: usize, dst: &mut [u8]) -> usize {
     if gi >= KGROUPS {
         return 0;
@@ -362,6 +376,7 @@ pub fn group_proto_into(s: &Consumers, gi: usize, dst: &mut [u8]) -> usize {
     n
 }
 
+#[cfg(feature = "kafka")]
 pub fn member_id_into(s: &Consumers, gi: usize, mi: usize, dst: &mut [u8]) -> usize {
     if !member_active(s, gi, mi) {
         return 0;
@@ -371,6 +386,7 @@ pub fn member_id_into(s: &Consumers, gi: usize, mi: usize, dst: &mut [u8]) -> us
     n
 }
 
+#[cfg(feature = "kafka")]
 pub fn member_meta_into(s: &Consumers, gi: usize, mi: usize, dst: &mut [u8]) -> usize {
     if !member_active(s, gi, mi) {
         return 0;
@@ -380,6 +396,7 @@ pub fn member_meta_into(s: &Consumers, gi: usize, mi: usize, dst: &mut [u8]) -> 
     n
 }
 
+#[cfg(feature = "kafka")]
 pub fn member_assignment_into(s: &Consumers, gi: usize, mi: usize, dst: &mut [u8]) -> usize {
     if !member_active(s, gi, mi) {
         return 0;
@@ -392,6 +409,7 @@ pub fn member_assignment_into(s: &Consumers, gi: usize, mi: usize, dst: &mut [u8
 /// Next broker-assigned member id for a client that sent none
 /// ("qm-<seq>"), written into `dst`. Returns its length. Consumes a
 /// sequence number, so call once per join that needs one.
+#[cfg(feature = "kafka")]
 pub fn next_member_id(s: &mut Consumers, gi: usize, dst: &mut [u8]) -> usize {
     if gi >= KGROUPS || dst.len() < 13 {
         return 0;
@@ -420,6 +438,7 @@ pub fn next_member_id(s: &mut Consumers, gi: usize, dst: &mut [u8]) -> usize {
 /// Admit a member. Returns its index, or None when the member table is
 /// full. A member that is already present is returned as-is; a new one
 /// bumps the generation, because membership changed.
+#[cfg(feature = "kafka")]
 pub fn member_join(s: &mut Consumers, gi: usize, id: &[u8], conn_id: u16) -> Option<usize> {
     if gi >= KGROUPS || id.is_empty() || id.len() > KG_NAME {
         return None;
@@ -456,6 +475,7 @@ pub fn member_join(s: &mut Consumers, gi: usize, id: &[u8], conn_id: u16) -> Opt
 ///
 /// Idempotent: replaying the same record refreshes the assignment in
 /// place rather than consuming a second member slot.
+#[cfg(feature = "kafka")]
 pub fn member_restore(s: &mut Consumers, name: &[u8], id: &[u8], assign: &[u8]) -> bool {
     if id.is_empty() || id.len() > KG_NAME {
         return false;
@@ -488,6 +508,7 @@ pub fn member_restore(s: &mut Consumers, name: &[u8], id: &[u8], assign: &[u8]) 
 
 /// Record the member's subscription metadata and the group's protocol
 /// name, as carried by JoinGroup.
+#[cfg(feature = "kafka")]
 pub fn member_set_meta(s: &mut Consumers, gi: usize, mi: usize, meta: &[u8], proto: &[u8]) {
     if !member_active(s, gi, mi) {
         return;
@@ -502,6 +523,7 @@ pub fn member_set_meta(s: &mut Consumers, gi: usize, mi: usize, meta: &[u8], pro
 
 /// Store one member's assignment, as pushed by the group leader in
 /// SyncGroup. False if the member is unknown.
+#[cfg(feature = "kafka")]
 pub fn member_set_assignment(s: &mut Consumers, gi: usize, id: &[u8], assign: &[u8]) -> bool {
     if gi >= KGROUPS {
         return false;
@@ -517,6 +539,7 @@ pub fn member_set_assignment(s: &mut Consumers, gi: usize, id: &[u8], assign: &[
 
 /// Release a member. Bumps the generation, and deactivates the group
 /// once its last member is gone so a stale name cannot hold a slot.
+#[cfg(feature = "kafka")]
 pub fn member_leave(s: &mut Consumers, gi: usize, mi: usize) {
     if !member_active(s, gi, mi) {
         return;
@@ -531,6 +554,7 @@ pub fn member_leave(s: &mut Consumers, gi: usize, mi: usize) {
 /// Slot `i`'s committed offset, if it holds one for this
 /// (group, topic). Lets a caller walk `0..OFFSET_SLOTS` to enumerate a
 /// topic's committed partitions without borrowing the table.
+#[cfg(feature = "kafka")]
 pub fn offset_at(s: &Consumers, i: usize, group: &[u8], topic: &[u8]) -> Option<(u16, i64)> {
     if i >= KOFFSETS {
         return None;
@@ -546,6 +570,7 @@ pub fn offset_at(s: &Consumers, i: usize, group: &[u8], topic: &[u8]) -> Option<
 }
 
 /// Slot count for `offset_at` walks.
+#[cfg(feature = "kafka")]
 pub const OFFSET_SLOTS: usize = KOFFSETS;
 
 // ── AMQP push consumers ─────────────────────────────────────────────
@@ -553,20 +578,22 @@ pub const OFFSET_SLOTS: usize = KOFFSETS;
 /// What the delivery pump needs to decide whether to push to a consumer
 /// and how to address the frame.
 #[derive(Clone, Copy)]
+#[cfg(feature = "amqp")]
 pub struct ConsumerView {
     pub conn_id: u16,
     pub channel: u16,
-    pub no_ack: bool,
     pub cursor: u64,
     pub next_dtag: u64,
     /// Registered through the coordinator (`consumer_set_coord`).
     pub coord: bool,
 }
 
+#[cfg(feature = "amqp")]
 pub fn consumer_active(s: &Consumers, ci: usize) -> bool {
     ci < ACONSUMERS && s.amqp[ci].active == 1
 }
 
+#[cfg(feature = "amqp")]
 pub fn consumer_view(s: &Consumers, ci: usize) -> Option<ConsumerView> {
     if !consumer_active(s, ci) {
         return None;
@@ -575,7 +602,6 @@ pub fn consumer_view(s: &Consumers, ci: usize) -> Option<ConsumerView> {
     Some(ConsumerView {
         conn_id: c.conn_id,
         channel: c.channel,
-        no_ack: c.no_ack == 1,
         cursor: c.cursor,
         next_dtag: c.next_dtag,
         coord: c.coord == 1,
@@ -585,6 +611,7 @@ pub fn consumer_view(s: &Consumers, ci: usize) -> Option<ConsumerView> {
 /// True when the consumer may be sent another delivery: `no_ack`
 /// consumers are always in credit, manual-ack consumers hold credit
 /// until the client acks.
+#[cfg(feature = "amqp")]
 pub fn consumer_in_credit(s: &Consumers, ci: usize) -> bool {
     if !consumer_active(s, ci) {
         return false;
@@ -593,6 +620,7 @@ pub fn consumer_in_credit(s: &Consumers, ci: usize) -> bool {
     c.no_ack == 1 || c.prefetch == 0 || c.unacked < c.prefetch
 }
 
+#[cfg(feature = "amqp")]
 pub fn consumer_queue_into(s: &Consumers, ci: usize, dst: &mut [u8]) -> usize {
     if !consumer_active(s, ci) {
         return 0;
@@ -602,6 +630,7 @@ pub fn consumer_queue_into(s: &Consumers, ci: usize, dst: &mut [u8]) -> usize {
     n
 }
 
+#[cfg(feature = "amqp")]
 pub fn consumer_tag_into(s: &Consumers, ci: usize, dst: &mut [u8]) -> usize {
     if !consumer_active(s, ci) {
         return 0;
@@ -614,6 +643,7 @@ pub fn consumer_tag_into(s: &Consumers, ci: usize, dst: &mut [u8]) -> usize {
 /// Find a free slot, or the existing registration for this
 /// (conn, channel) — AMQP allows one consumer per channel here, so a
 /// re-Consume replaces rather than duplicates.
+#[cfg(feature = "amqp")]
 pub fn consumer_slot(s: &Consumers, conn_id: u16, channel: u16) -> Option<usize> {
     for i in 0..ACONSUMERS {
         if s.amqp[i].active == 1 && s.amqp[i].conn_id == conn_id && s.amqp[i].channel == channel {
@@ -630,6 +660,7 @@ pub fn consumer_slot(s: &Consumers, conn_id: u16, channel: u16) -> Option<usize>
     clippy::too_many_arguments,
     reason = "one registration record, passed flat"
 )]
+#[cfg(feature = "amqp")]
 pub fn consumer_register(
     s: &mut Consumers,
     ci: usize,
@@ -662,20 +693,16 @@ pub fn consumer_register(
 
 /// Mark consumer `ci` as registered by a coordinator call: its deliveries
 /// are coordinator answers.
+#[cfg(feature = "amqp")]
 pub fn consumer_set_coord(s: &mut Consumers, ci: usize) {
     if ci < ACONSUMERS {
         s.amqp[ci].coord = 1;
     }
 }
 
-pub fn consumer_set_cursor(s: &mut Consumers, ci: usize, cursor: u64) {
-    if ci < ACONSUMERS {
-        s.amqp[ci].cursor = cursor;
-    }
-}
-
 /// Account one delivery: advance the cursor past `offset`, take the next
 /// delivery tag, and consume prefetch credit for manual-ack consumers.
+#[cfg(feature = "amqp")]
 pub fn consumer_delivered(s: &mut Consumers, ci: usize, offset: u64) {
     if !consumer_active(s, ci) {
         return;
@@ -689,6 +716,7 @@ pub fn consumer_delivered(s: &mut Consumers, ci: usize, offset: u64) {
 }
 
 /// Find the consumer owning (conn, channel), if any.
+#[cfg(feature = "amqp")]
 pub fn consumer_on_channel(s: &Consumers, conn_id: u16, channel: u16) -> Option<usize> {
     (0..ACONSUMERS).find(|&i| {
         s.amqp[i].active == 1 && s.amqp[i].conn_id == conn_id && s.amqp[i].channel == channel
@@ -697,6 +725,7 @@ pub fn consumer_on_channel(s: &Consumers, conn_id: u16, channel: u16) -> Option<
 
 /// Find the consumer on (conn, channel) whose tag matches, as
 /// Basic.Cancel addresses it.
+#[cfg(feature = "amqp")]
 pub fn consumer_by_tag(s: &Consumers, conn_id: u16, channel: u16, tag: &[u8]) -> Option<usize> {
     (0..ACONSUMERS).find(|&i| {
         let c = &s.amqp[i];
@@ -707,6 +736,7 @@ pub fn consumer_by_tag(s: &Consumers, conn_id: u16, channel: u16, tag: &[u8]) ->
     })
 }
 
+#[cfg(feature = "amqp")]
 pub fn consumer_release(s: &mut Consumers, ci: usize) {
     if ci < ACONSUMERS {
         s.amqp[ci] = AmqpConsumer::zero();
@@ -717,6 +747,7 @@ pub fn consumer_release(s: &mut Consumers, ci: usize) {
 /// `(last_acked, next_dtag)`, which makes single acks, `multiple` acks
 /// and the `dt == 0, multiple` "ack everything" idiom all exact.
 /// Returns how many deliveries the ack released.
+#[cfg(feature = "amqp")]
 pub fn consumer_ack(s: &mut Consumers, ci: usize, dt: u64, multiple: bool) -> u64 {
     if !consumer_active(s, ci) {
         return 0;

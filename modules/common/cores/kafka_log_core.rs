@@ -521,6 +521,20 @@ pub fn droppable_prefix(droppable: &[bool], n: usize, budget: u32) -> u32 {
 pub const OFFSET_ANCHORS: usize = 64;
 
 #[repr(C)]
+/// What a reader at some offset still needs of one raft partition
+/// (`OffsetIndex::needed_from`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Needed {
+    /// Entries from this raft index on.
+    From(u64),
+    /// No anchor of the partition lies at or after the seek point: the
+    /// partition holds nothing this reader will ask for.
+    Nothing,
+    /// The offset cannot be located at all, so nothing can be proved
+    /// expendable and the caller must claim everything.
+    Unlocated,
+}
+
 #[derive(Clone, Copy)]
 pub struct OffsetIndex {
     offsets: [u64; OFFSET_ANCHORS],
@@ -654,18 +668,16 @@ impl OffsetIndex {
 
     /// The lowest index of raft partition `partition` a reader starting
     /// at `offset` can still need: the first anchor of that partition at
-    /// or after the seek point. `Ok(None)` when no such anchor exists —
-    /// that partition holds nothing this reader will ask for.
-    /// `Err(())` when `offset` cannot be located at all, so nothing can
-    /// be proved expendable and the caller must claim everything.
-    pub fn needed_from(&self, offset: u64, partition: u16) -> Result<Option<u64>, ()> {
+    /// or after the seek point.
+    pub fn needed_from(&self, offset: u64, partition: u16) -> Needed {
         let Some(start) = self.seek_slot(offset) else {
-            return Err(());
+            return Needed::Unlocated;
         };
         let n = self.len as usize;
-        Ok((start..n)
-            .find(|&i| self.partitions[i] == partition)
-            .map(|i| self.indices[i]))
+        match (start..n).find(|&i| self.partitions[i] == partition) {
+            Some(i) => Needed::From(self.indices[i]),
+            None => Needed::Nothing,
+        }
     }
 
     /// Every raft partition this index holds an anchor for, as a bitmap

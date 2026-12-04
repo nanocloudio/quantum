@@ -13,12 +13,6 @@
 //! are impossible because the rank bytes are comparable as integers.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other quantum modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -28,23 +22,23 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 // ─── Schema ──────────────────────────────────────────────────────────
 
-// Surface byte values match the wire-form taxonomy.
-const SURFACE_STORAGE_BLOCK: u8 = 0;
+// Surface byte values match the wire-form taxonomy: 0 storage.block,
+// 1 file data, 2 storage.namespace, 3 storage.object. Only the surfaces
+// this node advertises are named.
 const SURFACE_FILE_DATA: u8 = 1;
 const SURFACE_STORAGE_NAMESPACE: u8 = 2;
 const SURFACE_STORAGE_OBJECT: u8 = 3;
 
 // Fence rank: byte value is the rank itself. Used directly by the
-// matcher: provided_byte >= required_byte ⇒ match.
-const FENCE_VOLATILE: u8 = 0;
-const FENCE_VIEW_CONSISTENT: u8 = 1;
+// matcher: provided_byte >= required_byte ⇒ match. The scale is
+// 0 volatile, 1 view-consistent, 2 local-durable, 3 revision-monotone,
+// 4 content-hashed, 5 replicated-durable; only the ranks this node
+// advertises are named.
 const FENCE_LOCAL_DURABLE: u8 = 2;
-const FENCE_REVISION_MONOTONE: u8 = 3;
-const FENCE_CONTENT_HASHED: u8 = 4;
 const FENCE_REPLICATED_DURABLE: u8 = 5;
 
 // MSG type allocated for capability traffic. Picks a number in the
@@ -188,16 +182,6 @@ impl ModuleState {
 }
 
 fluxor_rt::module_facts! { state: ModuleState }
-
-/// PIC module ABI entry: one-time process-wide init, before any instance
-/// exists.
-///
-/// # Safety
-/// `syscalls` is a kernel-owned table whose function pointers reach live
-/// kernel routines for the lifetime of the process.
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub unsafe extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// PIC module ABI entry: construct module state in `state` (kernel-allocated
 /// from the manifest-declared `state_size`).

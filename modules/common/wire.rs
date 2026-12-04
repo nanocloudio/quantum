@@ -8,11 +8,6 @@
 //! The `MSG_CLIENT_*` connection types in that range are Clustor
 //! `peer_router`'s, mirrored here.
 
-#![allow(
-    dead_code,
-    reason = "shared wire helpers; individual modules use different subsets of constants and codecs"
-)]
-
 // ── Clustor substrate types (duplicated for consistency) ────────────────────
 
 pub const MSG_CLIENT_PROPOSAL: u8 = 0x10;
@@ -262,6 +257,19 @@ pub const KAFKA_API_CLOSE: i16 = -1;
 pub const MSG_DEDUP_CHECK: u8 = 0xA0;
 pub const MSG_DEDUP_RESULT: u8 = 0xA1;
 pub const MSG_DEDUP_PHASE: u8 = 0xA2;
+/// MSG_DEDUP_FORGET  `[tenant:u32 LE][stream_hash:u64 LE]`
+///
+/// Record-only: drops every entry the stream holds. The apply path sends
+/// it when a session starts afresh (its generation restarts at 1), on
+/// every node and in log order, ahead of the new session's first check.
+/// A new session's packet identifiers are a new namespace (MQTT 3.1.1
+/// §3.1.2.4, 5.0 §3.1.2.4), but its keys repeat the last incarnation's
+/// `(stream, generation, packet_id)`: without this, the first QoS 1+
+/// PUBLISH of each later connection with the same client id was read as
+/// a duplicate and acknowledged without being delivered.
+pub const MSG_DEDUP_FORGET: u8 = 0xA3;
+/// Length of a MSG_DEDUP_FORGET payload.
+pub const DEDUP_FORGET_LEN: usize = 12;
 
 /// Length of the bare dedupe key, and the offset of the trailing phase
 /// byte in a check payload that carries one.

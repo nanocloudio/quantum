@@ -37,11 +37,6 @@
 // and re-issued by the requester after the LINK UP.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    unused_imports,
-    reason = "PIC build path-mounts modules/sdk/* via include!/mod, so each module's compile sees the full ABI surface; consumers use a subset"
-)]
 
 use core::ffi::c_void;
 
@@ -52,7 +47,7 @@ use fluxor_rt::*;
 
 // The exchange contract, through the provider core's own mount of it.
 #[path = "../../common/publish_exchange.rs"]
-mod publish_exchange;
+pub mod publish_exchange;
 use publish_exchange::exchange::{outcome, PAYLOAD_MAX, RECORD_MAX};
 use publish_exchange::PublishProvider;
 
@@ -73,7 +68,7 @@ use abi::contracts::net::net_proto::{
 };
 
 #[path = "../../common/authority.rs"]
-mod authority;
+pub mod authority;
 use authority::{Authority, PORT_QUANTUM_BROKER};
 
 // ── Sizing ───────────────────────────────────────────────────────────
@@ -234,8 +229,6 @@ struct SinkState {
 }
 
 mod params_def {
-    use super::p_u16;
-    use super::p_u32;
     use super::p_u8;
     use super::ptr_copy;
     use super::SinkState;
@@ -574,8 +567,8 @@ unsafe fn handle_requests(s: &mut SinkState) {
             flush_answers(s);
             continue;
         }
-        // FNV-1a (the runtime's): the record's identity across its re-issue.
-        let print = fnv1a(body);
+        // FNV-1a (the ABI's): the record's identity across its re-issue.
+        let print = abi::wire::fnv1a32(body);
 
         // Fresh packet id (1..=65535, never 0).
         s.packet_id = s.packet_id.wrapping_add(1);
@@ -988,12 +981,6 @@ fluxor_rt::module_facts! {
     state: SinkState,
     records: [in 0 NET_IN_ACCEPTS_RECORD = NET_BUF_SIZE, out 0 NET_OUT_MAX_RECORD = NET_BUF_SIZE],
 }
-
-/// # Safety
-/// `syscalls` is a kernel-owned table valid for the process lifetime.
-#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
-#[link_section = ".text.module_init"]
-pub unsafe extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// `state` / `params` / `syscalls` are kernel-owned buffers passed

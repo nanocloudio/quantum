@@ -52,12 +52,6 @@
 //! DISCONNECT) and answers it on a later step.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other quantum modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -67,7 +61,7 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 fluxor_rt::define_params! {
     ModuleState;
@@ -181,61 +175,46 @@ fluxor_rt::define_params! {
 /// table is neither shared nor durable.
 #[cfg(feature = "kafka")]
 #[path = "../../common/cores/kafka_idem_core.rs"]
-mod kafka_idem;
+pub mod kafka_idem;
 
 /// Kafka partition-log semantics — here for the retention decision and
 /// the RecordBatch timestamp it reads. Shared with the host test bed so
 /// "has this record aged out?" has one definition.
 #[cfg(feature = "kafka")]
-#[allow(
-    dead_code,
-    reason = "the core is compiled verbatim into every module that shares it; \
-              this module uses the retention half, the host tests the whole \
-              surface. Trimming it per consumer would fork the one definition \
-              the core exists to provide"
-)]
 #[path = "../../common/cores/kafka_log_core.rs"]
-mod kafka_log;
+pub mod kafka_log;
 
 /// Placement: which PRG owns a shard, whether it is this node's, and
 /// whether it is mid-fence. The same core `topic_engine` decides
 /// against, so both modules resolve a shard to the same owner.
-#[allow(
-    dead_code,
-    reason = "the core is compiled verbatim into every module that shares it \
-              and into the host test bed; this module uses the placement half \
-              (EdgeView + apply_placement_update), while topic_engine uses the \
-              routing half. Trimming it per consumer would fork the one \
-              definition the core exists to provide"
-)]
 #[path = "../../common/cores/edge_routing_core.rs"]
-mod edge;
+pub mod edge;
 
 mod consumers;
-mod correlate;
+pub mod correlate;
 /// Exact replay across a handoff: the QSR2 tail, the import cursor rule
 /// and the outbound delivery ledger (`cores/session_replay_core.rs`).
-mod replay {
+pub mod replay {
     include!("../../common/cores/session_replay_core.rs");
 }
 /// Where a delivery to a session goes so that it receives its deliveries
 /// in order: offered, parked, or queued.
-mod order {
+pub mod order {
     include!("../../common/cores/delivery_order_core.rs");
 }
 /// When a session's next client packet, or a delivery to it, may be taken.
-mod gate {
+pub mod gate {
     include!("../../common/cores/inflight_gate_core.rs");
 }
 /// What Clustor's refusal of a tagged proposal means for the operation
 /// waiting on it.
-mod refusal {
+pub mod refusal {
     include!("../../common/cores/proposal_refusal_core.rs");
 }
 /// Whether the entry a durable publish was assigned is the one committed
 /// at its index: the registration and completion bodies `flow` reads, and
 /// the applied term runs this module reports to it.
-mod term {
+pub mod term {
     include!("../../common/cores/ack_term_core.rs");
 }
 const _: () = assert!(term::REGISTER_LEN == wire::ACK_REGISTER_LEN);
@@ -255,34 +234,26 @@ const APPLIED_NOTICE_MS: u64 = 10;
 /// drains bring, and which sessions' fresh deliveries join their offline
 /// queue while it drains.
 #[path = "../../common/cores/messaging_flow_core.rs"]
-mod mflow;
+pub mod mflow;
 /// The ordered queue toward `messaging`: nothing asked of it is dropped
 /// on a full op edge.
 #[path = "../../common/cores/messaging_outbox_core.rs"]
-mod outbox;
-mod reply_hold;
+pub mod outbox;
+pub mod reply_hold;
 mod sessions;
 mod site;
-mod store;
-mod worker;
+pub mod store;
+pub mod worker;
 /// The site record (`QSS1`) and the cursors it carries, mounted beside the
 /// replay and identity cores it names by bare name.
-mod site_core {
+pub mod site_core {
     include!("../../common/cores/session_replay_core.rs");
     include!("../../common/cores/session_identity_core.rs");
     include!("../../common/cores/session_site_core.rs");
 }
 
-/// Kernel step ABI: 0=Continue, 1=Done, 2=Burst, 3=Ready. Returning
-/// Burst re-runs the domain's exec rotation within the same tick (up to
-/// the kernel's pass cap), so a record consumed here reaches its
-/// consumer in this tick instead of the next. We burst only when a
-/// record was actually consumed: an idle graph reports no burst and the
-/// tick costs exactly one pass.
-const STEP_BURST: i32 = 2;
-
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 
 use types::*;
 
@@ -353,12 +324,15 @@ const CODEC_INPUTS: usize = 3;
 const CODEC_ENV_HDR: usize = 5;
 /// Kafka codec envelope header, both directions:
 /// `[conn_id:u16 LE][proto=1][api_key:i16 LE][api_ver:i16 LE][corr:i32 LE]`.
+#[cfg(feature = "kafka")]
 const KAFKA_ENV_HDR: usize = 11;
 /// AMQP codec envelope header, both directions:
 /// `[conn_id:u16 LE][proto=2][op:u8][channel:u16 LE]`.
+#[cfg(feature = "amqp")]
 const AMQP_ENV_HDR: usize = 6;
 /// AMQP ingress fixed prefix: the envelope header plus the
 /// `delivery_tag:u64 LE` every op carries (0 where it has no meaning).
+#[cfg(feature = "amqp")]
 const AMQP_ENV_PREFIX: usize = AMQP_ENV_HDR + 8;
 
 /// Read the connection id off a codec envelope.
@@ -454,7 +428,6 @@ const MAX_PENDING_DLV: usize = wire::DELIVERY_ENVELOPE_MAX;
 const PENDING_ACK_SLOTS: usize = MAX_PENDING_CORRELATIONS;
 
 // MQTT packet types (mirrored in `protocol::mqtt`)
-const PKT_CONNECT: u8 = 1;
 const PKT_CONNACK: u8 = 2;
 
 const PKT_PUBLISH: u8 = 3;
@@ -547,6 +520,7 @@ fn user_props_block_len(buf: &[u8]) -> Option<usize> {
 const OP_PUBLISH: u8 = 0;
 const OP_PUBREL: u8 = 1;
 /// Kafka Produce awaiting quorum durability (ProduceResponse gating).
+#[cfg(any(feature = "kafka", feature = "amqp"))]
 const OP_KPRODUCE: u8 = 2;
 
 // ── Durable-publish inflight (generic; shared by Kafka + AMQP) ───────────────
@@ -602,12 +576,17 @@ const KAFKA_MAX_TOPIC: usize = 64;
 const KAFKA_INFLIGHT_TIMEOUT_MS: u64 = 8000;
 
 /// Kafka error codes surfaced on the produce path.
+#[cfg(feature = "kafka")]
 const KERR_NONE: i16 = 0;
+#[cfg(feature = "kafka")]
 const KERR_REQUEST_TIMED_OUT: i16 = 7;
+#[cfg(feature = "kafka")]
 const KERR_MESSAGE_TOO_LARGE: i16 = 10;
+#[cfg(feature = "kafka")]
 const KERR_INVALID_REQUEST: i16 = 42;
 /// Kafka `OFFSET_OUT_OF_RANGE`. The client's response is to apply its
 /// `auto.offset.reset` policy — which it can only do if we TELL it.
+#[cfg(feature = "kafka")]
 const KERR_OFFSET_OUT_OF_RANGE: i16 = 1;
 
 /// Largest record batch accepted per Produce request. The clustor
@@ -619,19 +598,24 @@ const KERR_OFFSET_OUT_OF_RANGE: i16 = 1;
 /// size their batches down (the protocol's designed-for response).
 /// 1900 = 2048 − tagged header (18) − op-body framing
 /// (`wire::PRODUCE_BODY_HDR`, 6) − max topic (64) − slack.
+#[cfg(any(feature = "kafka", feature = "amqp"))]
 const KAFKA_MAX_RECORDS_BYTES: usize = 1900;
 
 /// Which protocol a durability-gated publish inflight belongs to.
 /// Dispatches the MSG_ACK_EMIT handling: Kafka → ProduceResponse,
 /// AMQP → Basic.Ack (publisher confirm).
+#[cfg(feature = "kafka")]
 const KIN_PROTO_KAFKA: u8 = 1;
+#[cfg(feature = "amqp")]
 const KIN_PROTO_AMQP: u8 = 2;
 /// A Kafka OffsetCommit whose response is parked until its proposals
 /// are quorum-durable. Distinguished from `KIN_PROTO_KAFKA` because the
 /// completion emits a stored body rather than rebuilding a produce
 /// response from per-partition offsets.
+#[cfg(feature = "kafka")]
 const KIN_PROTO_KAFKA_OFFSET: u8 = 3;
 /// OffsetCommit op tag for `correlate`.
+#[cfg(any(feature = "kafka", feature = "amqp"))]
 const OP_KOFFSET: u8 = 3;
 
 /// Max partitions serviced in ONE Produce request (one topic). The
@@ -658,8 +642,11 @@ const KG_META: usize = 192;
 const KOFFSETS: usize = 64;
 
 /// Kafka error codes used by the group APIs.
+#[cfg(feature = "kafka")]
 const KERR_ILLEGAL_GENERATION: i16 = 22;
+#[cfg(feature = "kafka")]
 const KERR_UNKNOWN_MEMBER_ID: i16 = 25;
+#[cfg(feature = "kafka")]
 const KERR_REBALANCE_IN_PROGRESS: i16 = 27;
 
 // ── AMQP push consumers (Basic.Consume) ─────────────────────────────────────
@@ -674,6 +661,7 @@ const KERR_REBALANCE_IN_PROGRESS: i16 = 27;
 const ACONSUMERS: usize = 16;
 const AMQP_TAG_MAX: usize = 48;
 /// Deliveries pushed per consumer per tick (pump pacing).
+#[cfg(feature = "amqp")]
 const AMQP_DELIVER_QUOTA: usize = 4;
 
 // ── Apply-side message store (Kafka Fetch / AMQP Basic.Get) ────────────────
@@ -1176,16 +1164,6 @@ fluxor_rt::module_facts! {
     records: [in 1 COMMITTED_IN_ACCEPTS_RECORD = wire::ENVELOPE_HDR + BUF_SIZE],
 }
 
-/// PIC module ABI entry: one-time process-wide init, before any instance
-/// exists.
-///
-/// # Safety
-/// `syscalls` is a kernel-owned table whose function pointers reach live
-/// kernel routines for the lifetime of the process.
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub unsafe extern "C" fn module_init(_syscalls: *const c_void) {}
-
 /// PIC module ABI entry: construct module state in `state` (kernel-allocated
 /// from the manifest-declared `state_size`).
 ///
@@ -1432,7 +1410,7 @@ unsafe fn offer_codec_response(
 /// `sys` must point at a live kernel syscall table.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the envelope's fields and how a refusal is met; the two callers above are the API"
+    reason = "the codec envelope's proto, packet type, flags and body, plus how a refusal is met; emit_codec_response and offer_codec_response are its API"
 )]
 unsafe fn emit_codec_reply(
     s: &mut ModuleState,
@@ -3685,7 +3663,9 @@ unsafe fn emit_cold_fetch_response(
 /// the subscriber by `stream_hash` instead.
 const SESSION_SLOT_REMOTE: u32 = u32::MAX;
 
+#[cfg(feature = "kafka")]
 const KFETCH_MAX_TOPICS: usize = 8;
+#[cfg(feature = "kafka")]
 const KFETCH_MAX_PARTS: usize = 16;
 
 #[cfg(feature = "kafka")]
@@ -4090,10 +4070,7 @@ unsafe fn offer_amqp_response(
 
 /// # Safety
 /// `sys` must point at a live kernel syscall table.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the envelope's fields and how a refusal is met; the two callers above are the API"
-)]
+#[cfg(feature = "amqp")]
 unsafe fn emit_amqp_reply(
     s: &mut ModuleState,
     sys: &SyscallTable,
@@ -5342,7 +5319,7 @@ unsafe fn try_emit(sys: &SyscallTable, chan: i32, msg_type: u8, payload: &[u8]) 
     }
     // channel_write_msg writes the envelope atomically and returns the
     // total written count, or a negative value (CHAN_EAGAIN, oversize,
-    // EINVAL, ...) on failure. Anything ≤ 0 means the payload did not
+    // INVALID, ...) on failure. Anything ≤ 0 means the payload did not
     // reach the channel; the caller decides what to do.
     let total = (wire::ENVELOPE_HDR + payload.len()) as i32;
     let w = wire::channel_write_msg(sys, chan, msg_type, payload);
@@ -6771,6 +6748,21 @@ unsafe fn apply_qop_connect(
             keep_alive_ms: keep_alive_s.saturating_mul(1000),
         },
     );
+
+    // A session that starts afresh — no slot survived its last
+    // incarnation, so its generation restarts at 1 — would file dedupe
+    // keys `(stream, 1, packet_id)` the last incarnation already filed:
+    // a client reconnecting with the same id, and a clean-session client
+    // numbering its packets from 1 again, had its first QoS 1+ PUBLISH
+    // read as a duplicate, acknowledged and never delivered. The forget
+    // goes out on the same outbox as this session's checks, from apply
+    // on every node, so it lands ahead of them.
+    if sessions::generation(&s.sessions, i) == 1 {
+        let mut forget = [0u8; wire::DEDUP_FORGET_LEN];
+        forget[0..4].copy_from_slice(&tenant.to_le_bytes());
+        forget[4..12].copy_from_slice(&stream_hash.to_le_bytes());
+        to_messaging(s, sys, wire::MSG_DEDUP_FORGET, &forget);
+    }
 
     if was_transient {
         // Leader path: propose-side admitted, apply now makes it durable.
@@ -11247,6 +11239,11 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             try_emit(sys, s.out_metrics, wire::MSG_METRICS, &m);
         }
 
+        // Returning Burst re-runs the domain's exec rotation within the same
+        // tick (up to the kernel's pass cap), so a record consumed here
+        // reaches its consumer in this tick instead of the next. We burst only
+        // when a record was actually consumed: an idle graph reports no burst
+        // and the tick costs exactly one pass.
         if worked > 0 {
             StepReturn::Burst
         } else {

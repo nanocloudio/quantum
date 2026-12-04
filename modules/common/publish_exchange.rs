@@ -30,11 +30,6 @@
 //! the module reads `request_in`, writes `response_out` and talks to the
 //! broker; this decides what each record means and what is owed.
 
-#![allow(
-    dead_code,
-    reason = "shared provider; each connector uses the subset its broker's acknowledgement shape needs"
-)]
-
 // The exchange contract, re-exported: a connector reaches it through this
 // file (`publish_exchange::exchange`) so the types it hands back here are
 // the same types.

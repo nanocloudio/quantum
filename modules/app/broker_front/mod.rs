@@ -21,11 +21,6 @@
 // `modules/common/front_session.rs`.
 
 #![no_std]
-#![allow(
-    dead_code,
-    unused_imports,
-    reason = "PIC build path-mounts modules/sdk/* via include!/mod, so each module's compile sees the full ABI surface; consumers use a subset"
-)]
 
 use core::ffi::c_void;
 
@@ -35,21 +30,21 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 #[path = "../../common/front_session.rs"]
-mod front_session;
+pub mod front_session;
 use front_session::Answer;
 
 // The exchange contract, through `publish_exchange`'s mount of it, which
 // `subscribe_exchange` shares.
 #[path = "../../common/publish_exchange.rs"]
-mod publish_exchange;
+pub mod publish_exchange;
 use publish_exchange::exchange::{outcome, PAYLOAD_MAX, RECORD_MAX};
 use publish_exchange::PublishProvider;
 
 #[path = "../../common/subscribe_exchange.rs"]
-mod subscribe_exchange;
+pub mod subscribe_exchange;
 use subscribe_exchange::{Delivered, Subscriptions, Taken, HOLD_TWO};
 
 // The envelope numbering has one owner, `wire.rs`; the front's copy is held
@@ -633,12 +628,6 @@ unsafe fn read_session(s: &mut FrontState, now: u64) {
 // ── PIC module ABI ───────────────────────────────────────────────────
 
 fluxor_rt::module_facts! { state: FrontState }
-
-/// # Safety
-/// `syscalls` is a kernel-owned table valid for the process lifetime.
-#[unsafe(no_mangle)]
-#[link_section = ".text.module_init"]
-pub unsafe extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// `state` / `params` / `syscalls` are kernel-owned buffers passed across

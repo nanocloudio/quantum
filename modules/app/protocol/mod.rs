@@ -57,12 +57,6 @@
 //! module step itself always returns 0.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other quantum modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -72,34 +66,34 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 /// What a Metadata response says about the cluster — which brokers
 /// exist and who leads a partition. Shared with the host test bed so
 /// the decision has one definition and can be tested without a broker.
 #[cfg(feature = "kafka")]
 #[path = "../../common/cores/kafka_metadata_core.rs"]
-mod kafka_metadata;
+pub mod kafka_metadata;
 
 /// The order a Kafka connection's responses leave in: its requests' —
 /// what the protocol requires, whichever component answers each.
 #[cfg(feature = "kafka")]
 #[path = "../../common/cores/kafka_order_core.rs"]
-mod kafka_order;
+pub mod kafka_order;
 
 /// The transport anchor is `quantum_mqtt_anchor`'s, mounted here so the
 /// multi-protocol front door and the MQTT anchor are one implementation
 /// (docs/architecture/mqtt_anchor.md).
 #[path = "../quantum_mqtt_anchor/anchor.rs"]
-mod anchor;
+pub mod anchor;
 mod router;
 
 #[cfg(feature = "amqp")]
 mod amqp;
 #[cfg(feature = "kafka")]
-mod kafka;
+pub mod kafka;
 #[cfg(feature = "mqtt")]
-mod mqtt;
+pub mod mqtt;
 
 #[cfg(feature = "amqp")]
 use router::PROTO_AMQP;
@@ -111,7 +105,7 @@ use router::PROTO_MQTT;
 // The cluster's addresses, each named once as `host[:port]` — the same
 // core the broker's own connectors take their peer from.
 #[path = "../../common/authority.rs"]
-mod authority;
+pub mod authority;
 use authority::{Authority, PORT_QUANTUM_BROKER};
 
 /// Peers this module can be told about. Three is what the parameter
@@ -182,7 +176,7 @@ fluxor_rt::define_params! {
     // Eight bytes naming this anchor on every session id it mints and
     // every MON_SESSION line it emits.
     12, anchor_id, str, 0
-        => |s, d, len| { anchor::set_anchor_id(&mut s.anchor, d, len); };
+        => |s, d, len| { anchor::set_anchor_id(&mut s.anchor, core::slice::from_raw_parts(d, len)); };
     // Swap every attached session to the other worker every N
     // forwarded envelopes (0 = never). The gates' trigger; a
     // deployment drives swaps from its control plane.
@@ -232,14 +226,6 @@ fluxor_rt::define_params! {
         };
 }
 
-/// Kernel step ABI: 0=Continue, 1=Done, 2=Burst, 3=Ready. Returning
-/// Burst re-runs the domain's exec rotation within the same tick (up to
-/// the kernel's pass cap), so a record that arrives here reaches its
-/// consumer in this tick instead of the next. We burst only when a
-/// record was actually consumed: an idle graph reports no burst and the
-/// tick costs exactly one pass.
-const STEP_BURST: i32 = 2;
-
 /// Records drained from `raw_in` per step. Sized to stay ahead of a full
 /// peer_router ingest burst so classification never becomes the
 /// pipeline's rate limiter.
@@ -253,16 +239,22 @@ const RESP_BUDGET: usize = 64;
 /// from the router's PROTO_* vocabulary: these are the values
 /// session_processor stamps (see its `emit_kafka_response` /
 /// `emit_amqp_response`).
+#[cfg(feature = "mqtt")]
 const SESSION_PROTO_MQTT: u8 = 0;
+#[cfg(feature = "kafka")]
 const SESSION_PROTO_KAFKA: u8 = 1;
+#[cfg(feature = "amqp")]
 const SESSION_PROTO_AMQP: u8 = 2;
 
 /// Component identity stamped into the metric envelope's `metric_id`
 /// field so governance's telemetry keys per component rather than by payload
 /// hash (standards `fluxor-modules.md` §8 rule 8).
 const METRIC_ID_ROUTER: u8 = 0x21;
+#[cfg(feature = "mqtt")]
 const METRIC_ID_MQTT: u8 = 0x22;
+#[cfg(feature = "kafka")]
 const METRIC_ID_KAFKA: u8 = 0x23;
+#[cfg(feature = "amqp")]
 const METRIC_ID_AMQP: u8 = 0x24;
 const METRIC_ID_ANCHOR: u8 = 0x25;
 
@@ -365,16 +357,6 @@ fluxor_rt::module_facts! {
     records: [out 1 FRAMES_OUT_MAX_RECORD = abi::CHANNEL_BUFFER_SIZE],
 }
 
-/// PIC module ABI entry: one-time process-wide init, before any instance
-/// exists.
-///
-/// # Safety
-/// `syscalls` is a kernel-owned table whose function pointers reach live
-/// kernel routines for the lifetime of the process.
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub unsafe extern "C" fn module_init(_syscalls: *const c_void) {}
-
 /// Adopt the advertised addresses into the tables the Kafka codec
 /// encodes from. `false` when one was given and is not `host[:port]` —
 /// a broker that advertises an address nobody can parse sends every
@@ -397,14 +379,14 @@ unsafe fn adopt_addresses(s: &mut ModuleState) -> bool {
     {
         if s.advertised.is_set() {
             let host = s.advertised.host();
-            kafka::set_advertised_host(&mut s.kafka, host.as_ptr(), host.len());
+            kafka::set_advertised_host(&mut s.kafka, host);
             s.kafka.advertised_port = s.advertised.port();
         }
         let mut i = 0;
         while i < ADVERTISED_PEERS {
             if s.peers[i].is_set() {
                 let host = s.peers[i].host();
-                kafka::set_peer_host(&mut s.kafka, i, host.as_ptr(), host.len());
+                kafka::set_peer_host(&mut s.kafka, i, host);
                 s.kafka.peer_ports[i] = s.peers[i].port();
             }
             i += 1;
@@ -788,6 +770,11 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
 
+        // Returning Burst re-runs the domain's exec rotation within the same
+        // tick (up to the kernel's pass cap), so a record that arrives here
+        // reaches its consumer in this tick instead of the next. We burst only
+        // when a record was actually consumed: an idle graph reports no burst
+        // and the tick costs exactly one pass.
         if worked > 0 {
             StepReturn::Burst
         } else {

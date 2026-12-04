@@ -64,12 +64,6 @@
 //! module step itself always returns 0.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other quantum modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -79,13 +73,13 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 
 /// Whether a registered entry is the one committed at its index.
-mod term {
+pub mod term {
     include!("../../common/cores/ack_term_core.rs");
 }
 const _: () = assert!(term::REGISTER_LEN == wire::ACK_REGISTER_LEN);
@@ -95,13 +89,6 @@ const _: () = assert!(term::EMIT_LEN == wire::ACK_EMIT_LEN);
 mod ack;
 mod backpressure;
 mod prefetch;
-
-/// Kernel step ABI: 0=Continue, 1=Done, 2=Burst, 3=Ready. Returning
-/// Burst re-runs the domain's exec rotation within the same tick, so an
-/// ack raised by a durability proof reaches the session state machine in
-/// this tick rather than the next. Burst only when a record was
-/// consumed, so idle ticks are unchanged.
-const STEP_BURST: i32 = 2;
 
 /// Records drained from `forward_in` per step. Sized to the sum of the
 /// consumers' budgets so no type starves another.
@@ -141,16 +128,6 @@ struct ModuleState {
 }
 
 fluxor_rt::module_facts! { state: ModuleState }
-
-/// PIC module ABI entry: one-time process-wide init, before any instance
-/// exists.
-///
-/// # Safety
-/// `syscalls` is a kernel-owned table whose function pointers reach live
-/// kernel routines for the lifetime of the process.
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub unsafe extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// PIC module ABI entry: construct module state in `state` (kernel-allocated
 /// from the manifest-declared `state_size`).
@@ -387,6 +364,10 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             emit_metrics(sys, s.out_metrics, METRIC_ID_PREFETCH, &m[..n]);
         }
 
+        // Returning Burst re-runs the domain's exec rotation within the same
+        // tick, so an ack raised by a durability proof reaches the session
+        // state machine in this tick rather than the next. Burst only when a
+        // record was consumed, so idle ticks are unchanged.
         if worked > 0 {
             StepReturn::Burst
         } else {

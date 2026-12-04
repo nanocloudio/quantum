@@ -38,7 +38,8 @@
 //!   1. MSG_APPLY_RESET_FANOUT → `dedup::on_reset`, `offline::on_reset` and
 //!      `retained::on_reset`. Unbudgeted: a reset is a control frame that
 //!      all three components must observe.
-//!   2. MSG_DEDUP_CHECK        → `dedup::on_check`      (≤16/step)
+//!   2. MSG_DEDUP_CHECK        → `dedup::on_check`      (≤16/step,
+//!      shared with MSG_DEDUP_FORGET → `dedup::on_forget`)
 //!   3. MSG_OFFLINE_ENQUEUE    → `offline::on_enqueue`  (≤8/step)
 //!   4. MSG_OFFLINE_RECONNECT  → `offline::on_reconnect`(≤4/step)
 //!   5. MSG_RETAINED_WRITE     → `retained::on_write`   (≤8/step)
@@ -68,12 +69,6 @@
 //! module step itself always returns 0.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other quantum modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -83,34 +78,20 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 mod dedup;
-mod offline;
+pub mod offline;
 mod retained;
 
 /// What a bus still owes when its result edge had no room for an answer.
 #[path = "../../common/cores/messaging_hold_core.rs"]
-mod hold;
+pub mod hold;
 
 /// Placement: shared with `session_processor` and `topic_engine` so all
 /// three resolve a shard to the same owner.
-#[allow(
-    dead_code,
-    reason = "the core is compiled verbatim into every module that shares it; \
-              this module uses the placement half, topic_engine the routing \
-              half. Trimming it per consumer would fork the one definition \
-              the core exists to provide"
-)]
 #[path = "../../common/cores/edge_routing_core.rs"]
-mod edge;
-
-/// Kernel step ABI: 0=Continue, 1=Done, 2=Burst, 3=Ready. Returning
-/// Burst re-runs the domain's exec rotation within the same tick, so a
-/// reply reaches the session state machine in this tick rather than the
-/// next. Burst only when a record was consumed, so idle ticks are
-/// unchanged.
-const STEP_BURST: i32 = 2;
+pub mod edge;
 
 /// Records drained from `op_in` per step. Sized to the sum of the
 /// component budgets (16 + 8 + 4 + 8 + 8) so a step can satisfy every
@@ -170,16 +151,6 @@ struct ModuleState {
 }
 
 fluxor_rt::module_facts! { state: ModuleState }
-
-/// PIC module ABI entry: one-time process-wide init, before any instance
-/// exists.
-///
-/// # Safety
-/// `syscalls` is a kernel-owned table whose function pointers reach live
-/// kernel routines for the lifetime of the process.
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub unsafe extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// PIC module ABI entry: construct module state in `state` (kernel-allocated
 /// from the manifest-declared `state_size`).
@@ -435,6 +406,13 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     wire::MSG_DEDUP_PHASE => {
                         dedup::on_phase(&mut s.dedup, &s.buf[..plen]);
                     }
+                    // A whole-table walk: charged to the check budget so
+                    // a burst of fresh sessions stays within the step's
+                    // bound.
+                    wire::MSG_DEDUP_FORGET => {
+                        checks += 1;
+                        dedup::on_forget(&mut s.dedup, &s.buf[..plen]);
+                    }
                     wire::MSG_OFFLINE_ENQUEUE => {
                         enqueues += 1;
                         offline::on_enqueue(&mut s.offline, &s.buf[..plen], now);
@@ -518,6 +496,10 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             emit_metrics(sys, s.out_metrics, METRIC_ID_RETAINED, &m[..n]);
         }
 
+        // Returning Burst re-runs the domain's exec rotation within the same
+        // tick, so a reply reaches the session state machine in this tick
+        // rather than the next. Burst only when a record was consumed, so idle
+        // ticks are unchanged.
         if worked > 0 {
             StepReturn::Burst
         } else {

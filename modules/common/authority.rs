@@ -9,11 +9,6 @@
 //!
 //! `#[path]`-mounted by each connector, like `wire.rs` and `types.rs`.
 
-#![allow(
-    dead_code,
-    reason = "shared dial helper; each connector uses one protocol port and a subset of the surface"
-)]
-
 // The net contract, from the SDK its parent mounts as `abi`: the
 // contract names the message registry through the SDK's own tree, so it
 // is not mounted on its own here.

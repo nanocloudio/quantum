@@ -104,7 +104,7 @@ use super::{dev_log, SyscallTable};
 include!("../../common/cores/mqtt_anchor_core.rs");
 include!("../../common/cores/anchor_continuity_core.rs");
 use fluxor_sdk::cores::session_handoff::*;
-mod identity {
+pub mod identity {
     include!("../../common/cores/session_identity_core.rs");
 }
 use identity::{mint_session_id, session_id_conn, FIRST_EPOCH};
@@ -553,16 +553,13 @@ pub unsafe fn handle_dir(a: &mut Anchor, sys: &SyscallTable) -> u32 {
 }
 
 /// Set `anchor_id` from a parameter string (up to 8 bytes, zero padded).
-pub fn set_anchor_id(a: &mut Anchor, d: *const u8, len: usize) {
-    if d.is_null() || len == 0 {
+pub fn set_anchor_id(a: &mut Anchor, id: &[u8]) {
+    if id.is_empty() {
         return;
     }
-    let n = len.min(8);
+    let n = id.len().min(8);
     a.anchor_id = [0; 8];
-    // SAFETY: the caller hands a TLV value of `len` readable bytes.
-    unsafe {
-        core::ptr::copy_nonoverlapping(d, a.anchor_id.as_mut_ptr(), n);
-    }
+    a.anchor_id[..n].copy_from_slice(&id[..n]);
 }
 
 #[inline]
@@ -689,19 +686,19 @@ unsafe fn mon(
         }
     }
     let c = a.conns[usize::from(conn)];
-    let _ = super::dev_mon_session(
-        sys,
-        a.self_idx,
+    let session = super::MonSession {
+        self_idx: a.self_idx,
+        session_id: c.session_id.as_ptr(),
+        epoch: c.epoch,
+    };
+    let ev = super::MonSessionEvent {
         event,
-        c.session_id.as_ptr(),
-        c.epoch,
-        a.anchor_id.as_ptr(),
-        core::ptr::null(),
+        anchor_id: a.anchor_id.as_ptr(),
+        worker_id: core::ptr::null(),
         reason,
         status,
-        a.mon_buf.as_mut_ptr(),
-        a.mon_buf.len(),
-    );
+    };
+    let _ = super::dev_mon_session(sys, &session, &ev, a.mon_buf.as_mut_ptr(), a.mon_buf.len());
 }
 
 // ── The seam write ───────────────────────────────────────────────────
@@ -2120,11 +2117,6 @@ pub unsafe fn log_hb(a: &Anchor, sys: &SyscallTable) {
     dev_log(sys, 3, line.as_ptr(), pos);
 }
 
-#[inline]
-pub fn phase(a: &Anchor, conn: u16) -> Phase {
-    a.conns[usize::from(conn)].phase
-}
-
 // ── Anchor continuity (docs/architecture/anchor_continuity.md) ───────
 
 /// The class an attachment is made under: transport-migratable when this
@@ -2233,6 +2225,9 @@ unsafe fn export_qac(a: &mut Anchor, sys: &SyscallTable, conn: u16) {
 
 /// `conn` closed here: the paired anchor drops the record it holds of
 /// it (`MSG_ANCHOR_QAC_RETIRE`).
+///
+/// # Safety
+/// `sys` must be the live kernel syscall table.
 pub unsafe fn retire_qac(a: &mut Anchor, sys: &SyscallTable, conn: u16) {
     if a.continuity == 0 || a.state_out < 0 || gate_seat(a, conn).is_none() {
         return;
@@ -2243,6 +2238,9 @@ pub unsafe fn retire_qac(a: &mut Anchor, sys: &SyscallTable, conn: u16) {
 
 /// `MSG_ANCHOR_QAC [session_id]` on `cmd_in`: export that session's
 /// record now (a planned cut asks after its quiesce).
+///
+/// # Safety
+/// `sys` must be the live kernel syscall table.
 pub unsafe fn qac_request(a: &mut Anchor, sys: &SyscallTable, p: &[u8]) {
     if p.len() < SID {
         return;
@@ -2279,6 +2277,9 @@ pub enum ProductionStep {
 }
 
 /// Admit a `MSG_ANCHOR_PRODUCTION` from worker `w` through `conn`'s gate.
+///
+/// # Safety
+/// `sys` must be the live kernel syscall table.
 pub unsafe fn production_step(
     a: &mut Anchor,
     sys: &SyscallTable,
@@ -2363,6 +2364,9 @@ pub fn production_conn(a: &Anchor, frame: &[u8]) -> u16 {
 /// bytes of its output (some of which the standby may already have held):
 /// it is inside the horizon once the transport's report reaches its last
 /// byte, and the worker is told then.
+///
+/// # Safety
+/// `sys` must be the live kernel syscall table.
 pub unsafe fn production_taken(
     a: &mut Anchor,
     sys: &SyscallTable,
@@ -2384,6 +2388,9 @@ pub unsafe fn production_taken(
 /// `MSG_CLIENT_HORIZON [conn][bytes_through]` on `raw_in`: the transport's
 /// mirrored output horizon for `conn` moved. Every production whose last
 /// byte it reached is accepted, and the worker is told.
+///
+/// # Safety
+/// `sys` must be the live kernel syscall table.
 pub unsafe fn transport_horizon(a: &mut Anchor, sys: &SyscallTable, p: &[u8]) {
     if p.len() < wire::CLIENT_HORIZON_LEN {
         return;
@@ -2441,6 +2448,9 @@ unsafe fn report_horizon(a: &mut Anchor, sys: &SyscallTable, w: usize, conn: u16
 /// `MSG_ANCHOR_QAC_RETIRE` drops the session's. A record that does not
 /// decode is dropped and counted. Without continuity there is nothing to
 /// import.
+///
+/// # Safety
+/// `sys` must be the live kernel syscall table.
 pub unsafe fn handle_state(a: &mut Anchor, sys: &SyscallTable, now: u64) -> u32 {
     if a.state_in < 0 || a.continuity == 0 {
         return 0;
@@ -2573,6 +2583,9 @@ pub fn on_data(a: &mut Anchor, conn: u16) {
 /// be imported, is closed and its client reconnects. Returns the MQTT
 /// version the codec decodes the connection under and the byte its
 /// input resumes at.
+///
+/// # Safety
+/// `sys` must be the live kernel syscall table.
 pub unsafe fn on_resumed(
     a: &mut Anchor,
     sys: &SyscallTable,

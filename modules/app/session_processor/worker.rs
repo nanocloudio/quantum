@@ -434,11 +434,6 @@ pub fn admit(w: &mut Worker, buf: &mut [u8], n: usize) -> Option<(u8, usize)> {
     }
 }
 
-/// The delivery high-water of the attachment on `conn_id`.
-pub fn delivery_hw(w: &Worker, conn_id: u16) -> u64 {
-    w.bindings[usize::from(conn_id)].delivery_hw
-}
-
 /// Forward a committed `QASW` swap record to the anchor as
 /// `MSG_ANCHOR_SWAP`, sequenced by its place in the log so the anchor
 /// executes it once however many workers forward it.
@@ -625,19 +620,19 @@ unsafe fn mon(
         }
     }
     let b = w.bindings[usize::from(conn_id)];
-    let _ = super::dev_mon_session(
-        sys,
-        w.self_idx,
+    let session = super::MonSession {
+        self_idx: w.self_idx,
+        session_id: b.session_id.as_ptr(),
+        epoch: b.epoch,
+    };
+    let ev = super::MonSessionEvent {
         event,
-        b.session_id.as_ptr(),
-        b.epoch,
-        core::ptr::null(),
-        w.id_bytes.as_ptr(),
+        anchor_id: core::ptr::null(),
+        worker_id: w.id_bytes.as_ptr(),
         reason,
         status,
-        w.mon_buf.as_mut_ptr(),
-        w.mon_buf.len(),
-    );
+    };
+    let _ = super::dev_mon_session(sys, &session, &ev, w.mon_buf.as_mut_ptr(), w.mon_buf.len());
 }
 
 // ── Session-scoped helpers over the parent state ─────────────────────
@@ -1079,7 +1074,7 @@ unsafe fn send_record_frames(
     let mut end = [0u8; SID_EPOCH + 4];
     end[..SID].copy_from_slice(sid);
     end[SID..SID_EPOCH].copy_from_slice(&epoch.to_le_bytes());
-    end[SID_EPOCH..].copy_from_slice(&handoff_crc32(&w.export_buf[..len]).to_le_bytes());
+    end[SID_EPOCH..].copy_from_slice(&fluxor_abi::wire::crc32(&w.export_buf[..len]).to_le_bytes());
     ok &= write_ctrl(w, sys, types[2], &end);
     ok
 }
@@ -1279,7 +1274,7 @@ unsafe fn detach(s: &mut ModuleState, sys: &SyscallTable, conn: u16, reason: u8)
 ///
 /// # Safety
 /// `sys` must be the live kernel syscall table.
-pub unsafe fn client_gone(s: &mut ModuleState, sys: &SyscallTable, conn: u16) -> bool {
+pub(crate) unsafe fn client_gone(s: &mut ModuleState, sys: &SyscallTable, conn: u16) -> bool {
     if !matches!(
         s.worker.bindings[usize::from(conn)].phase,
         Phase::Attached | Phase::Draining
@@ -1295,7 +1290,7 @@ pub unsafe fn client_gone(s: &mut ModuleState, sys: &SyscallTable, conn: u16) ->
 ///
 /// # Safety
 /// `sys` must be the live kernel syscall table.
-pub unsafe fn handle_ctrl(s: &mut ModuleState, sys: &SyscallTable, now: u64) -> u32 {
+pub(crate) unsafe fn handle_ctrl(s: &mut ModuleState, sys: &SyscallTable, now: u64) -> u32 {
     let mut worked = 0u32;
     for seam in 0..2u8 {
         let chan = if seam == 0 {
@@ -1836,7 +1831,7 @@ unsafe fn commit_import(
 // The identity core's `Binding` models the same phases for the host
 // tests; here the attachment table above is the live state and only the
 // reconciliation rule is used.
-mod identity {
+pub mod identity {
     include!("../../common/cores/session_identity_core.rs");
 }
 use identity::{reconcile_generation, SI_STATUS_OK};
@@ -1846,7 +1841,7 @@ use identity::{reconcile_generation, SI_STATUS_OK};
 ///
 /// # Safety
 /// `sys` must be the live kernel syscall table.
-pub unsafe fn step(s: &mut ModuleState, sys: &SyscallTable, now: u64) {
+pub(crate) unsafe fn step(s: &mut ModuleState, sys: &SyscallTable, now: u64) {
     checkpoint_pass(s, sys, now);
     super::seat_step(s, sys);
     // `busy_len` is re-read every iteration: a settle drain below
@@ -1906,17 +1901,6 @@ pub unsafe fn step(s: &mut ModuleState, sys: &SyscallTable, now: u64) {
             bm.dirty = 0;
         }
     }
-}
-
-/// Fill the component's metric payload.
-pub fn metrics(w: &Worker, m: &mut [u8; 24]) -> usize {
-    m[0..4].copy_from_slice(&w.attached.to_le_bytes());
-    m[4..8].copy_from_slice(&w.exported.to_le_bytes());
-    m[8..12].copy_from_slice(&w.imported.to_le_bytes());
-    m[12..16].copy_from_slice(&w.resumed.to_le_bytes());
-    m[16..20].copy_from_slice(&w.refused.to_le_bytes());
-    m[20..24].copy_from_slice(&w.frozen_parked.to_le_bytes());
-    24
 }
 
 // ── Anchor continuity: productions and the re-anchor exchange ───────

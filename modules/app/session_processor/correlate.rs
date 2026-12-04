@@ -210,10 +210,6 @@ fn stash_note_ready(s: &mut Correlate, slot: usize) {
     }
 }
 
-pub fn stash_occupied(s: &Correlate, slot: usize) -> bool {
-    slot < STASH_SLOTS && s.stash_active[slot] == 1
-}
-
 pub fn stash_dedup_state(s: &Correlate, slot: usize) -> u8 {
     if slot < STASH_SLOTS {
         s.stash_dedup_state[slot]
@@ -227,10 +223,6 @@ pub fn stash_set_dedup_state(s: &mut Correlate, slot: usize, state: u8) {
         s.stash_dedup_state[slot] = state;
         stash_note_ready(s, slot);
     }
-}
-
-pub fn stash_is_durable(s: &Correlate, slot: usize) -> bool {
-    slot < STASH_SLOTS && s.stash_durable[slot] != 0
 }
 
 pub fn stash_mark_durable(s: &mut Correlate, slot: usize) {

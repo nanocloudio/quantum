@@ -24,7 +24,8 @@
 //!
 //! ## Per-step bound
 //!
-//! `RX_QUOTA` records off `in_raw` and `RESP_QUOTA` off `in_responses`;
+//! The module step (`mod.rs`) bounds the drain: `RX_BUDGET` records off
+//! `raw_in` and `RESP_BUDGET` off `responses_in`;
 //! `step` is O(`KCONNS` × `kafka_order::DEPTH`).
 
 use super::abi::SyscallTable;
@@ -60,10 +61,6 @@ const MAX_KREQ: usize = 8100;
 const KCONNS: usize = 256;
 /// Frame/scratch buffer size (responses, outbound envelopes).
 const OUT_BUF: usize = 8192;
-/// Per-tick drain quotas. Ingress must outrun the router component's 64
-/// records/tick; response encode matches the session side's burst.
-const RX_QUOTA: usize = 64;
-const RESP_QUOTA: usize = 64;
 /// Bytes of conn-id prefix on every client record.
 const CID: usize = 2;
 /// Session envelope header:
@@ -202,36 +199,26 @@ pub struct Kafka {
     scratch: [u8; OUT_BUF],
 }
 
+/// Record peer `i`'s advertised host. Bounded and non-empty only;
+/// oversize or empty is ignored so the default survives.
+pub fn set_peer_host(s: &mut Kafka, i: usize, host: &[u8]) {
+    if i >= super::kafka_metadata::MAX_BROKERS || host.is_empty() || host.len() > MAX_HOST_LEN {
+        return;
+    }
+    s.peer_hosts[i][..host.len()].copy_from_slice(host);
+    s.peer_host_lens[i] = host.len() as u8;
+}
+
 /// Set the broker address advertised in Metadata responses. Must be the
 /// address CLIENTS can reach (e.g. the rig's LAN IP), not the bind
 /// address. Bounded and non-empty only; oversize or empty is ignored so
 /// the default survives.
-///
-/// # Safety
-///
-/// `d` must be valid for `len` reads (the param-macro contract).
-/// Record peer `i`'s advertised host.
-///
-/// # Safety
-/// `d` must point to `len` readable bytes, or be null.
-pub unsafe fn set_peer_host(s: &mut Kafka, i: usize, d: *const u8, len: usize) {
-    if i >= super::kafka_metadata::MAX_BROKERS || d.is_null() || len == 0 || len > MAX_HOST_LEN {
+pub fn set_advertised_host(s: &mut Kafka, host: &[u8]) {
+    if host.is_empty() || host.len() > MAX_HOST_LEN {
         return;
     }
-    core::ptr::copy_nonoverlapping(d, s.peer_hosts[i].as_mut_ptr(), len);
-    s.peer_host_lens[i] = len as u8;
-}
-
-pub unsafe fn set_advertised_host(s: &mut Kafka, d: *const u8, len: usize) {
-    if d.is_null() || len == 0 || len > MAX_HOST_LEN {
-        return;
-    }
-    // SAFETY: caller guarantees `d` is valid for `len` reads, and `len`
-    // is bounded by MAX_HOST_LEN above.
-    unsafe {
-        core::ptr::copy_nonoverlapping(d, s.advertised_host.as_mut_ptr(), len);
-    }
-    s.advertised_host_len = len as u8;
+    s.advertised_host[..host.len()].copy_from_slice(host);
+    s.advertised_host_len = host.len() as u8;
 }
 
 /// Component defaults. Channel handles are assigned by the

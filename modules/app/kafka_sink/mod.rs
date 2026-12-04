@@ -22,11 +22,6 @@
 // exchange mechanics live in `modules/common/publish_exchange.rs`.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    unused_imports,
-    reason = "PIC build path-mounts modules/sdk/* via include!/mod, so each module's compile sees the full ABI surface; consumers use a subset"
-)]
 
 use core::ffi::c_void;
 
@@ -37,12 +32,12 @@ use fluxor_rt::*;
 
 // The exchange contract, through the provider core's own mount of it.
 #[path = "../../common/publish_exchange.rs"]
-mod publish_exchange;
+pub mod publish_exchange;
 use publish_exchange::exchange::{outcome, KEY_MAX, PAYLOAD_MAX, RECORD_MAX};
 use publish_exchange::PublishProvider;
 
 #[path = "../../common/cores/kafka_core.rs"]
-mod kafka_core;
+pub mod kafka_core;
 
 use kafka_core::{kafka_crc32c, kafka_request, kafka_response_header, kafka_response_len, KReader};
 
@@ -63,7 +58,7 @@ use abi::contracts::net::net_proto::{
 };
 
 #[path = "../../common/authority.rs"]
-mod authority;
+pub mod authority;
 use authority::{Authority, PORT_QUANTUM_BROKER};
 
 // ── Kafka constants ──────────────────────────────────────────────────
@@ -171,8 +166,6 @@ struct SinkState {
 }
 
 mod params_def {
-    use super::p_u16;
-    use super::p_u32;
     use super::ptr_copy;
     use super::SinkState;
     use super::MAX_TOPIC_LEN;
@@ -755,12 +748,6 @@ fluxor_rt::module_facts! {
     state: SinkState,
     records: [in 0 NET_IN_ACCEPTS_RECORD = NET_BUF_SIZE, out 0 NET_OUT_MAX_RECORD = NET_BUF_SIZE],
 }
-
-/// # Safety
-/// `syscalls` is a kernel-owned table valid for the process lifetime.
-#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
-#[link_section = ".text.module_init"]
-pub unsafe extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// `state` / `params` / `syscalls` are kernel-owned buffers passed

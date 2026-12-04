@@ -89,6 +89,12 @@ const fn chunks_for(len: usize) -> usize {
     len.div_ceil(OFFLINE_CHUNK)
 }
 
+impl Default for OfflineQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl OfflineQueue {
     /// An empty queue. A module empties its own in place with
     /// [`Self::init`] instead: the queue is too large for the stack.

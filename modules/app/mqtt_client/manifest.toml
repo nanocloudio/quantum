@@ -10,6 +10,17 @@ hardware_targets = ["rp2350", "bcm2712", "linux"]
 # forwards received PUBLISH payloads on `app_out`. The complement to quantum's
 # broker-side `protocol` mqtt codec: this is the constrained-node publisher
 # (e.g. a pico2w sensor) that talks TO a broker.
+#
+# Params (see mod.rs's header): authority, client_id, keepalive_s,
+# subscribe_topic, subscribe_topic2, and
+#   topic_prefix   (str, <= 128 bytes, default empty) — every topic is
+#                  relative to it: SUBSCRIBE filters are prefix+subscribe_topic,
+#                  app_in topics are published on prefix+topic, app_out topics
+#                  arrive with the prefix stripped. A relative publish topic
+#                  holding `#`/`+` or starting with `/` is dropped and logged.
+#                  Per board, so typically `${provision:mqtt.topic_prefix}`.
+#                  Empty: topics are absolute, exactly as before.
+#   publish_retain (u8 0|1, default 0) — RETAIN on every PUBLISH.
 
 [[ports]]
 name = "net_in"
@@ -25,7 +36,8 @@ name = "app_in"
 index = 1
 direction = "input"
 content_type = "OctetStream"
-# in[1]: application messages to PUBLISH (framed [topic_len][topic][hdr][payload]).
+# in[1]: application messages to PUBLISH, framed [topic_len u8][topic][payload]
+# (topic relative to topic_prefix when one is set).
 buffer_size = 256
 
 [[ports]]
@@ -42,7 +54,8 @@ name = "app_out"
 index = 1
 direction = "output"
 content_type = "OctetStream"
-# out[1]: received PUBLISH payloads delivered to the application.
+# out[1]: received PUBLISH messages, framed [topic_len u8][topic][payload]
+# (topic relative to topic_prefix when one is set).
 buffer_size = 256
 # CHAN_BUF_SIZE — app frames are guarded to total_frame <= 192.
 max_record = 192

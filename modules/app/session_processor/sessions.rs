@@ -382,17 +382,6 @@ pub fn unlend(s: &mut Sessions, si: usize) {
     }
 }
 
-pub fn init(s: &mut Sessions) {
-    for x in s.slots.iter_mut() {
-        *x = Session::zero();
-    }
-    for i in 0..MAX_SESSIONS {
-        s.prefetch_credit[i] = 0;
-        s.sub_outstanding[i] = 0;
-    }
-    rebuild_index(s);
-}
-
 // ── Index maintenance ───────────────────────────────────────────────
 
 #[inline]
@@ -500,25 +489,6 @@ fn reindex(s: &mut Sessions, si: usize) {
     }
 }
 
-/// Rebuild both indexes and the free stack from the slot array. Slots
-/// are pushed highest-first so `allocate` hands out the lowest index
-/// first on a fresh table.
-fn rebuild_index(s: &mut Sessions) {
-    s.stream_head = [NIL; STREAM_BUCKETS];
-    s.conn_head = [NIL; CONN_BUCKETS];
-    s.free_len = 0;
-    for i in 0..MAX_SESSIONS {
-        s.stream_next[i] = NIL;
-        s.conn_next[i] = NIL;
-        s.idx_in_stream[i] = 0;
-        s.idx_in_conn[i] = 0;
-        s.in_free[i] = 0;
-    }
-    for i in (0..MAX_SESSIONS).rev() {
-        reindex(s, i);
-    }
-}
-
 // ── Subscriber flow control ─────────────────────────────────────────
 
 pub fn prefetch_credit(s: &Sessions, si: usize) -> u32 {
@@ -555,12 +525,6 @@ pub fn note_delivery(s: &mut Sessions, si: usize) -> u32 {
 pub fn note_ack(s: &mut Sessions, si: usize) {
     if si < MAX_SESSIONS {
         s.sub_outstanding[si] = s.sub_outstanding[si].saturating_sub(1);
-    }
-}
-
-pub fn set_sub_outstanding(s: &mut Sessions, si: usize, n: u32) {
-    if si < MAX_SESSIONS {
-        s.sub_outstanding[si] = n;
     }
 }
 
@@ -717,18 +681,10 @@ pub fn is_active(s: &Sessions, si: usize) -> bool {
 /// without touching its record.
 #[derive(Clone, Copy)]
 pub struct SessionView {
-    pub tenant: TenantId,
-    pub stream_hash: StreamHash,
-    pub session_generation: SessionGeneration,
-    pub protocol: u8,
     pub conn_id: u16,
     pub active: bool,
-    pub persisted: bool,
     pub transient: bool,
-    pub clean_start: bool,
     pub keep_alive_ms: u32,
-    pub session_expiry_s: u32,
-    pub receive_maximum: u16,
     pub last_activity_ms: u64,
     pub disconnected_at_ms: u64,
 }
@@ -742,18 +698,10 @@ pub fn view(s: &Sessions, si: usize) -> Option<SessionView> {
         return None;
     }
     Some(SessionView {
-        tenant: x.tenant,
-        stream_hash: x.stream_hash,
-        session_generation: x.session_generation,
-        protocol: x.protocol,
         conn_id: x.conn_id,
         active: x.active == 1,
-        persisted: x.persisted == 1,
         transient: x.transient == 1,
-        clean_start: x.clean_start == 1,
         keep_alive_ms: x.keep_alive_ms,
-        session_expiry_s: x.session_expiry_s,
-        receive_maximum: x.receive_maximum,
         last_activity_ms: x.last_activity_ms,
         disconnected_at_ms: x.disconnected_at_ms,
     })
@@ -825,28 +773,6 @@ pub fn touch(s: &mut Sessions, si: usize, now: u64) {
     }
 }
 
-/// True when the client has missed its keep-alive window. MQTT 3.1.1
-/// §3.1.2.10 gives a 1.5× grace on the negotiated interval.
-pub fn keepalive_expired(s: &Sessions, si: usize, now: u64) -> bool {
-    if si >= MAX_SESSIONS || s.slots[si].active != 1 {
-        return false;
-    }
-    let ka = s.slots[si].keep_alive_ms;
-    ka != 0 && now.wrapping_sub(s.slots[si].last_activity_ms) > (ka as u64) * 3 / 2
-}
-
-/// True when a disconnected-but-persisted session has outlived its
-/// expiry interval and its slot may be reclaimed.
-pub fn session_expired(s: &Sessions, si: usize, now: u64) -> bool {
-    if si >= MAX_SESSIONS || s.slots[si].persisted != 1 {
-        return false;
-    }
-    let secs = s.slots[si].session_expiry_s;
-    secs != 0
-        && s.slots[si].disconnected_at_ms != 0
-        && now.wrapping_sub(s.slots[si].disconnected_at_ms) > (secs as u64) * 1000
-}
-
 /// Take the next subscriber-delivery packet id. MQTT reserves id 0, so
 /// a wrap lands on 1.
 pub fn next_sub_packet_id(s: &mut Sessions, si: usize) -> u16 {
@@ -860,20 +786,6 @@ pub fn next_sub_packet_id(s: &mut Sessions, si: usize) -> u16 {
     } else {
         id_full as u16
     }
-}
-
-/// Take the next packet id for a broker-originated publish, wrapping
-/// through the 1..=65535 range MQTT reserves (id 0 is illegal).
-pub fn next_packet_id(s: &mut Sessions, si: usize) -> u16 {
-    if si >= MAX_SESSIONS {
-        return 1;
-    }
-    let x = &mut s.slots[si];
-    x.next_msg_id = x.next_msg_id.wrapping_add(1);
-    if x.next_msg_id == 0 || x.next_msg_id > 0xFFFF {
-        x.next_msg_id = 1;
-    }
-    x.next_msg_id as u16
 }
 
 // ── Lifecycle ───────────────────────────────────────────────────────
@@ -1006,15 +918,6 @@ pub fn set_receive_maximum(s: &mut Sessions, si: usize, n: u16) {
     }
 }
 
-pub fn set_conn(s: &mut Sessions, si: usize, conn_id: u16, protocol: u8) {
-    if si < MAX_SESSIONS {
-        s.slots[si].conn_id = conn_id;
-        s.slots[si].conn_bound = 1;
-        s.slots[si].protocol = protocol;
-        reindex(s, si);
-    }
-}
-
 pub fn mark_transient(s: &mut Sessions, si: usize) {
     if si < MAX_SESSIONS {
         s.slots[si].transient = 1;
@@ -1064,15 +967,6 @@ pub fn receive_maximum(s: &Sessions, si: usize) -> u16 {
 
 pub fn clean_start(s: &Sessions, si: usize) -> bool {
     si < MAX_SESSIONS && s.slots[si].clean_start != 0
-}
-
-/// Reclaim an expired persisted slot: identity and delivery state go,
-/// the slot returns to the free pool.
-pub fn reclaim(s: &mut Sessions, si: usize) {
-    if si < MAX_SESSIONS {
-        s.slots[si] = Session::zero();
-        reindex(s, si);
-    }
 }
 
 /// Free the slot entirely.
@@ -1462,10 +1356,9 @@ pub fn inflight_entries(
         return 0;
     }
     let mut n = 0usize;
-    for (ii, e) in s.slots[si].inflight.iter().enumerate() {
+    for e in s.slots[si].inflight.iter() {
         if e.active == 1 {
             out[n] = InflightView {
-                index: ii,
                 packet_id: e.packet_id,
                 qos: e.qos,
                 phase: e.phase,
@@ -1575,13 +1468,6 @@ pub fn set_will_deadline(s: &mut Sessions, si: usize, at_ms: u64) {
     }
 }
 
-/// True when an armed delayed Will has come due.
-pub fn will_due(s: &Sessions, si: usize, now: u64) -> bool {
-    si < MAX_SESSIONS
-        && s.slots[si].pending_will_fire_at_ms != 0
-        && now >= s.slots[si].pending_will_fire_at_ms
-}
-
 pub fn will_deadline(s: &Sessions, si: usize) -> u64 {
     if si < MAX_SESSIONS {
         s.slots[si].pending_will_fire_at_ms
@@ -1603,7 +1489,6 @@ pub fn will_delay_ms(s: &Sessions, si: usize) -> u32 {
 /// What an in-flight entry carries for the QoS state machine.
 #[derive(Clone, Copy)]
 pub struct InflightView {
-    pub index: usize,
     pub packet_id: u16,
     pub qos: u8,
     pub phase: u8,
@@ -1619,7 +1504,6 @@ pub struct InflightView {
 impl InflightView {
     pub const fn zero() -> Self {
         Self {
-            index: 0,
             packet_id: 0,
             qos: 0,
             phase: 0,
@@ -1643,7 +1527,6 @@ pub fn inflight_view(s: &Sessions, si: usize, ii: usize) -> Option<InflightView>
         return None;
     }
     Some(InflightView {
-        index: ii,
         packet_id: e.packet_id,
         direction: e.direction,
         partition_id: e.partition_id,
@@ -1674,14 +1557,6 @@ pub fn inflight_add(
 pub fn inflight_release(s: &mut Sessions, si: usize, ii: usize) {
     if si < MAX_SESSIONS && ii < MAX_INFLIGHT_PER_SESSION {
         s.slots[si].inflight[ii].active = 0;
-    }
-}
-
-/// Advance a QoS 2 entry to the PUBREL phase.
-/// The PUBREC for this QoS 2 flow went out.
-pub fn inflight_mark_rec_sent(s: &mut Sessions, si: usize, ii: usize) {
-    if si < MAX_SESSIONS && ii < MAX_INFLIGHT_PER_SESSION {
-        s.slots[si].inflight[ii].rec_sent = 1;
     }
 }
 
