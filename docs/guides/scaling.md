@@ -31,7 +31,7 @@ What is missing is everything the phases are named after:
 
 1. **No per-phase work.** The state machine sequences the phases and
    enforces their safety rules, but activating a slot, installing a
-   snapshot and streaming a WAL tail are not implemented — so
+   snapshot for a slot and streaming a WAL tail are not implemented — so
    `migrate-phase-done` asserts the completion of work nothing
    performed.
 2. **No online membership change.** `ADD_VOTER` and `REMOVE_VOTER`

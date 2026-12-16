@@ -779,7 +779,12 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     s.nbuf.as_mut_ptr().add(NET_FRAME_HDR + 2),
                     chunk,
                 );
-                (sys.channel_write)(s.net_out, s.nbuf.as_ptr(), NET_FRAME_HDR + total_payload);
+                // A refused frame is offered again: counted as sent, it would
+                // leave a hole in the stream.
+                let frame = NET_FRAME_HDR + total_payload;
+                if (sys.channel_write)(s.net_out, s.nbuf.as_ptr(), frame) < frame as i32 {
+                    break;
+                }
                 s.req_sent += chunk as u16;
             }
         }

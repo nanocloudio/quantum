@@ -315,6 +315,8 @@ struct MqttState {
 
     // RX reassembly (MQTT framing over net data)
     rx_have: u16,
+    /// Bytes still to pass over of a packet larger than `rx_buf`.
+    rx_skip: u32,
     _rx_pad: u16,
 
     // TX tracking
@@ -612,7 +614,8 @@ unsafe fn start_send(s: &mut MqttState, len: usize) -> bool {
 // ============================================================================
 
 /// Process a complete MQTT packet from rx_buf.
-/// Returns bytes consumed, or 0 if incomplete.
+/// Returns bytes consumed, or 0 if incomplete — or if the packet ended the
+/// connection, which empties rx_buf with it.
 unsafe fn process_rx_packet(s: &mut MqttState) -> usize {
     let have = s.rx_have as usize;
     if have < 2 {
@@ -733,7 +736,64 @@ unsafe fn process_rx_packet(s: &mut MqttState) -> usize {
         }
     }
 
+    // A refused CONNACK or SUBACK left for a redial: the bytes went with the
+    // connection, and there is nothing of them to consume.
+    if s.conn_present == 0 {
+        return 0;
+    }
     total
+}
+
+/// Process every complete packet in rx_buf.
+unsafe fn drain_rx(s: &mut MqttState) {
+    loop {
+        let consumed = process_rx_packet(s);
+        if consumed == 0 {
+            return;
+        }
+        compact_rx(s, consumed);
+    }
+}
+
+/// Take one segment of the connection's byte stream, processing packets as
+/// they complete. A packet larger than rx_buf is passed over whole — this
+/// client cannot hold it, and leaving the connection over it would meet it
+/// again on every redial (a retained message is sent on each SUBSCRIBE).
+unsafe fn take_segment(s: &mut MqttState, mut src: *const u8, mut len: usize) {
+    while len > 0 {
+        if s.rx_skip > 0 {
+            let n = len.min(s.rx_skip as usize);
+            s.rx_skip -= n as u32;
+            src = src.add(n);
+            len -= n;
+            continue;
+        }
+        let have = s.rx_have as usize;
+        let n = len.min(RX_BUF_SIZE - have);
+        ptr_copy(s.rx_buf.as_mut_ptr().add(have), src, n);
+        s.rx_have = (have + n) as u16;
+        src = src.add(n);
+        len -= n;
+        drain_rx(s);
+        if s.conn_present == 0 {
+            return;
+        }
+        if (s.rx_have as usize) < RX_BUF_SIZE {
+            continue;
+        }
+        // Full, and no packet in it is complete: the one at the front is
+        // larger than the buffer.
+        let (rem_len, rl_bytes) =
+            decode_remaining_length(s.rx_buf.as_ptr().add(1), RX_BUF_SIZE - 1);
+        if rl_bytes == 0 {
+            log_err(s, b"[mqtt] malformed packet length; dropping connection");
+            enter_reconnect(s);
+            return;
+        }
+        log_err(s, b"[mqtt] skipped a packet larger than the receive buffer");
+        s.rx_skip = (1 + rl_bytes + rem_len - RX_BUF_SIZE) as u32;
+        s.rx_have = 0;
+    }
 }
 
 /// Read from net_in channel, extract MSG_DATA payloads into rx_buf, process MQTT packets.
@@ -743,18 +803,6 @@ unsafe fn handle_rx(s: &mut MqttState) {
         return;
     }
     let sys = &*s.syscalls;
-
-    // Try to process any buffered data first if buffer is full
-    let space = RX_BUF_SIZE - s.rx_have as usize;
-    if space == 0 {
-        let consumed = process_rx_packet(s);
-        if consumed > 0 {
-            compact_rx(s, consumed);
-        } else {
-            s.rx_have = 0;
-        }
-        return;
-    }
 
     // Poll net_in for data
     let poll = (sys.channel_poll)(s.net_in_chan, POLL_IN);
@@ -794,44 +842,10 @@ unsafe fn handle_rx(s: &mut MqttState) {
         }
         let data_len = payload_len - 2;
 
-        // INCREMENTAL DRAIN: process already-buffered complete MQTT packets
-        // first, freeing the maximum reassembly space before admitting this
-        // segment. TCP coalesces several small packets into one fragment (up to
-        // MAX_DATA_FRAGMENT), and that's valid — never reconnect over it.
-        loop {
-            let consumed = process_rx_packet(s);
-            if consumed == 0 {
-                break;
-            }
-            compact_rx(s, consumed);
-        }
-        let space = RX_BUF_SIZE - s.rx_have as usize;
-        if data_len > space {
-            // Even drained, a single MQTT packet exceeds rx_buf — genuinely too
-            // big for this minimal client. Reconnect rather than mis-parse.
-            log_err(s, b"[mqtt] oversized packet; dropping connection");
-            enter_reconnect(s);
-            return;
-        }
-        let src = nbuf.add(NET_FRAME_HDR + 2); // skip frame hdr + conn_id
-        let dst = s.rx_buf.as_mut_ptr().add(s.rx_have as usize);
-        let mut i = 0;
-        while i < data_len {
-            *dst.add(i) = *src.add(i);
-            i += 1;
-        }
-        s.rx_have += data_len as u16;
         s.tlm.bytes_in = s.tlm.bytes_in.wrapping_add(data_len as u32);
         s.last_activity_ms = millis(s);
-
-        // Process the newly-coalesced packets.
-        loop {
-            let consumed = process_rx_packet(s);
-            if consumed == 0 {
-                break;
-            }
-            compact_rx(s, consumed);
-        }
+        // Skip the frame header and conn_id.
+        take_segment(s, nbuf.add(NET_FRAME_HDR + 2), data_len);
     }
 }
 
@@ -1019,6 +1033,7 @@ unsafe fn enter_reconnect_after(s: &mut MqttState, delay: Option<u64>) {
 
     // Reset RX/TX state
     s.rx_have = 0;
+    s.rx_skip = 0;
     s.tx_len = 0;
     s.tx_sent = 0;
 

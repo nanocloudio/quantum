@@ -59,6 +59,7 @@ max_inline_lines    = 80
 [[ci.hygiene.allow_crate_root]]
 files = [
     "tests/harness/mods/app_modules/tests/ack_overwrite.rs",
+    "tests/harness/mods/app_modules/tests/client_teardown.rs",
     "tests/harness/mods/app_modules/tests/co_located_workers.rs",
     "tests/harness/mods/app_modules/tests/dedup_fresh_session.rs",
     "tests/harness/mods/app_modules/tests/failed_proposal_release.rs",
@@ -75,6 +76,7 @@ the rest is the module's."""
 [[ci.hygiene.allow_crate_root]]
 files = [
     "tests/harness/mods/app_modules/tests/ack_overwrite.rs",
+    "tests/harness/mods/app_modules/tests/client_teardown.rs",
     "tests/harness/mods/app_modules/tests/co_located_workers.rs",
     "tests/harness/mods/app_modules/tests/dedup_fresh_session.rs",
     "tests/harness/mods/app_modules/tests/failed_proposal_release.rs",
@@ -91,6 +93,7 @@ call them against a mock SyscallTable."""
 [[ci.hygiene.allow_crate_root]]
 files = [
     "tests/harness/mods/app_modules/tests/ack_overwrite.rs",
+    "tests/harness/mods/app_modules/tests/client_teardown.rs",
     "tests/harness/mods/app_modules/tests/co_located_workers.rs",
     "tests/harness/mods/app_modules/tests/dedup_fresh_session.rs",
     "tests/harness/mods/app_modules/tests/failed_proposal_release.rs",
@@ -139,7 +142,9 @@ test by panicking with what it found."""
 # Host-crate gate: quantum has no root Cargo workspace, so `fluxor ci`
 # phase 2 is omitted and the tools/ crates are built, linted and tested
 # by nothing. `tools/ci/host_crates.sh` closes that hole.
-scripts = ["tools/ci/shadow_guard.sh", "tools/ci/host_crates.sh"]
+#
+# Broker smoke: boots the broker and serves clients, stock ones included.
+scripts = ["tools/ci/shadow_guard.sh", "tools/ci/host_crates.sh", "tools/ci/broker_smoke.sh"]
 
 [ci.templates]
 # Quantum's graphs are concrete YAML (no __KEY__ placeholders today), so

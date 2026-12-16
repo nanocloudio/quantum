@@ -19,7 +19,7 @@ leaves the work in its channel for a later step.
 | QoS 1 op body | Shape | `QOS1_OP_MAX` | modules/common/wire.rs | 2048 | The apply side holds each QoS 1+ publish, commit-gated, in a stash slot of this size. A larger op body is not proposed: the publish is refused as for `RAFT_ENTRY_MAX`. |
 | Raft entry body | Shape | `RAFT_ENTRY_MAX` | modules/common/wire.rs | 2048 | Clustor's `wal_frame::MAX_ENTRY_BODY`: a proposal past it is never committed. A QoS 1 publish's entry carries 41 bytes besides its topic and payload, so it binds before `QOS1_OP_MAX`. A PUBLISH past either (`wire::publish_fits`) is refused before it is proposed, Packet too large: DISCONNECT with reason 0x95 to an MQTT 5 client, then the connection closed; an MQTT 3.1.1 client's connection is closed. Counted (`toolarge=` on `session_processor`'s heartbeat). |
 | MQTT 5 Maximum Packet Size | Shape | `MQTT5_MAX_PACKET` | modules/common/wire.rs | RAFT_ENTRY_MAX - QOS1_ENTRY_FIXED + MQTT5_PUBLISH_FRAMING_MIN | Derived: 2014, advertised in every MQTT 5 CONNACK — the largest packet whose PUBLISH, at any QoS, fits the Raft entry. A larger PUBLISH is refused as for `RAFT_ENTRY_MAX` when its entry does not fit. |
-| Envelope payload | Shape | `MAX_PAYLOAD` | modules/common/wire.rs | 0xFFFF | The `len u16` of the wire envelope `[msg_type][len][payload]`. |
+| Envelope payload | Shape | `MAX_PAYLOAD` | modules/common/wire.rs | clustor_wire::MAX_PAYLOAD | Clustor's bound, 0xFFFF. The `len u16` of the wire envelope `[msg_type][len][payload]`. |
 | Wire message | Shape | `MAX_MSG` | modules/common/wire.rs | crate::abi::CHANNEL_BUFFER_SIZE | One envelope written or read whole (8192 bytes). A larger message is refused by the writer; a reader discards one it cannot hold, whole. |
 | Delivery envelope | Shape | `DELIVERY_ENVELOPE_MAX` | modules/common/wire.rs | 4112 | The largest `MSG_TOPIC_DELIVER`: every hop that holds one — a worker's delivery park, `messaging`'s offline queue — holds this much, so no delivery a publish can make is refused for its size. |
 
@@ -61,7 +61,7 @@ that outruns it ends the subscription with `ABORT STALLED`.
 QOS1_OP_MAX | modules/common/wire.rs | 2048
 RAFT_ENTRY_MAX | modules/common/wire.rs | 2048
 MQTT5_MAX_PACKET | modules/common/wire.rs | RAFT_ENTRY_MAX - QOS1_ENTRY_FIXED + MQTT5_PUBLISH_FRAMING_MIN
-MAX_PAYLOAD | modules/common/wire.rs | 0xFFFF
+MAX_PAYLOAD | modules/common/wire.rs | clustor_wire::MAX_PAYLOAD
 MAX_MSG | modules/common/wire.rs | crate::abi::CHANNEL_BUFFER_SIZE
 MAX_MSG | modules/common/wire.rs | crate::abi::CHANNEL_BUFFER_SIZE
 DELIVERY_ENVELOPE_MAX | modules/common/wire.rs | 4112

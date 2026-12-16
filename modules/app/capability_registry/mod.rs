@@ -21,6 +21,8 @@ use fluxor_abi as abi;
 
 use fluxor_rt::*;
 
+#[path = "../../../target/fluxor/clustor-common/ring_metrics.rs"]
+pub mod ring_metrics;
 #[path = "../../common/wire.rs"]
 pub mod wire;
 
@@ -108,7 +110,7 @@ struct ModuleState {
     in_peer_ad: i32,
     out_local_ad: i32,
     out_query_reply: i32,
-    out_metrics: i32,
+    ring: ring_metrics::RingClock,
 
     tick: u32,
     advertise_at_next_tick: u8,
@@ -216,7 +218,7 @@ pub unsafe extern "C" fn module_new(
         s.in_peer_ad = dev_channel_port(sys, 0, 1);
         s.out_local_ad = out_chan;
         s.out_query_reply = dev_channel_port(sys, 1, 1);
-        s.out_metrics = dev_channel_port(sys, 1, 2);
+        s.ring = ring_metrics::RingClock::new();
 
         s.tick = 0;
         s.advertise_at_next_tick = 1;
@@ -310,6 +312,20 @@ fn parse_advertisement(buf: &[u8]) -> Option<Advertisement<'_>> {
     Some((node_id, entries, take))
 }
 
+/// What this module reports on the telemetry ring. The manifest lists
+/// these names, in this order.
+fn samples(s: &ModuleState) -> [ring_metrics::Sample; 4] {
+    [
+        ring_metrics::counter("ads_emitted", i64::from(s.ads_emitted)),
+        ring_metrics::counter("queries_handled", i64::from(s.queries_handled)),
+        ring_metrics::counter("peer_ads_received", i64::from(s.peer_ads_received)),
+        ring_metrics::counter(
+            "advertisements_rejected",
+            i64::from(s.rejected_advertisements),
+        ),
+    ]
+}
+
 /// PIC module ABI entry: run one scheduler step against this instance.
 ///
 /// # Safety
@@ -343,6 +359,10 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     }
                 }
             }
+        }
+
+        if let Some(report) = s.ring.due(sys, dev_millis(sys), 1) {
+            report.run(sys, 0, ring_metrics::NODE, &samples(s));
         }
 
         // ── Peer advertisement ingest ──

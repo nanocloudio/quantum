@@ -14,7 +14,7 @@
 //! Params: `authority` (`host[:port]`, port 5672 when omitted), `user`,
 //!         `pass`, `vhost`.
 
-#![no_std]
+#![cfg_attr(not(feature = "host-test"), no_std)]
 
 use core::ffi::c_void;
 
@@ -151,7 +151,7 @@ fluxor_rt::module_facts! {
 /// # Safety
 /// `state` is the kernel-owned buffer a prior `module_new` initialised, and is
 /// exclusively borrowed for the duration of the call.
-#[no_mangle]
+#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
 #[link_section = ".text.module_drain"]
 pub unsafe extern "C" fn module_drain(state: *mut u8) -> i32 {
     unsafe {
@@ -167,7 +167,7 @@ pub unsafe extern "C" fn module_drain(state: *mut u8) -> i32 {
 /// `state` / `params` / `syscalls` are kernel-owned buffers passed across the
 /// module ABI. The kernel guarantees `state` is at least `state_size` bytes,
 /// `params` is at least `params_len` bytes, and `state` is zero-initialised.
-#[no_mangle]
+#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
 #[link_section = ".text.module_new"]
 pub unsafe extern "C" fn module_new(
     in_chan: i32,
@@ -334,32 +334,29 @@ unsafe fn feed(s: &mut AmqpState, sys: &SyscallTable, ev: AEv, now: u64, tune: (
 }
 
 /// Parse and dispatch every complete frame in the accumulation buffer.
+/// Each is taken out of the buffer before it is acted on: a frame that ends
+/// the connection (`AAct::Fail`) empties the buffer with it.
 unsafe fn drain_frames(s: &mut AmqpState, sys: &SyscallTable, now: u64) {
     while let Some(f) = amqp_parse_frame(&s.acc[..s.acc_len as usize]) {
-        if f.ftype == FRAME_METHOD {
-            if let Some((class, meth)) = amqp_method_id(&s.acc[f.payload_start..f.payload_end]) {
-                if let Some(ev) = amqp_classify(class, meth) {
-                    let tune = if ev == AEv::GotTune {
-                        amqp_parse_tune(&s.acc[f.payload_start..f.payload_end])
-                            .unwrap_or((0, 131072, 0))
-                    } else {
-                        (0, 0, 0)
-                    };
-                    feed(s, sys, ev, now, tune);
-                }
-            }
-        }
-        // consume the frame
-        let total = f.total;
-        let rem = s.acc_len as usize - total;
-        let mut k = 0usize;
-        while k < rem {
-            s.acc[k] = s.acc[total + k];
-            k += 1;
+        let payload = f.payload_start..f.payload_end;
+        let event = if f.ftype == FRAME_METHOD {
+            amqp_method_id(&s.acc[payload.clone()])
+                .and_then(|(class, meth)| amqp_classify(class, meth))
+        } else {
+            None
+        };
+        let tune = if event == Some(AEv::GotTune) {
+            amqp_parse_tune(&s.acc[payload]).unwrap_or((0, 131072, 0))
+        } else {
+            (0, 0, 0)
+        };
+        let rem = s.acc_len as usize - f.total;
+        for k in 0..rem {
+            s.acc[k] = s.acc[f.total + k];
         }
         s.acc_len = rem as u32;
-        if s.acc_len == 0 {
-            break;
+        if let Some(event) = event {
+            feed(s, sys, event, now, tune);
         }
     }
 }
@@ -369,7 +366,7 @@ unsafe fn drain_frames(s: &mut AmqpState, sys: &SyscallTable, now: u64) {
 /// # Safety
 /// `state` is the kernel-owned buffer a prior `module_new` initialised, and is
 /// exclusively borrowed for the duration of the call.
-#[no_mangle]
+#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
 #[link_section = ".text.module_step"]
 pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
@@ -475,7 +472,12 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     s.nbuf.as_mut_ptr().add(NET_FRAME_HDR + 2),
                     chunk,
                 );
-                (sys.channel_write)(s.net_out, s.nbuf.as_ptr(), NET_FRAME_HDR + total_payload);
+                // A refused frame is offered again: counted as sent, it would
+                // leave a hole in the stream.
+                let frame = NET_FRAME_HDR + total_payload;
+                if (sys.channel_write)(s.net_out, s.nbuf.as_ptr(), frame) < frame as i32 {
+                    break;
+                }
                 s.req_sent += chunk as u16;
             }
         }

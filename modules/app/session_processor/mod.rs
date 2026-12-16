@@ -31,13 +31,12 @@
 //!   out[3] messaging_out  — dedup/offline/retained/group/txn ops (wire envelope)
 //!   out[4] forward_out    — inflight register + lag signal to `flow`
 //!   out[5] audit_out      — audit events (wire envelope)
-//!   out[6] metrics_out    — metrics (wire envelope)
-//!   out[7] proposals_tagged — correlation-prefixed proposals for QoS 1+
-//!   out[8] wal_request    — cold-read request for a Kafka Fetch
-//!   out[9] retention_floor — lowest raft index this broker still needs
-//!   out[10] cp_out        — committed entries the control plane owns
-//!   out[11] ctrl_out      — SessionCtrlV1 replies and export frames
-//!   out[12] front_out     — responses to the in-graph front's sessions
+//!   out[6] proposals_tagged — correlation-prefixed proposals for QoS 1+
+//!   out[7] wal_request    — cold-read request for a Kafka Fetch
+//!   out[8] retention_floor — lowest raft index this broker still needs
+//!   out[9] cp_out        — committed entries the control plane owns
+//!   out[10] ctrl_out      — SessionCtrlV1 replies and export frames
+//!   out[11] front_out     — responses to the in-graph front's sessions
 //!
 //! The in-graph front (`broker_front`) speaks the codec envelope on its own
 //! pair, `front_in` / `front_out`, with connection ids from
@@ -60,8 +59,25 @@ use fluxor_abi as abi;
 
 use fluxor_rt::*;
 
+#[path = "../../../target/fluxor/clustor-common/ring_metrics.rs"]
+pub mod ring_metrics;
 #[path = "../../common/wire.rs"]
 pub mod wire;
+
+// Clustor's side of the committed stream: the cursors and installs, and the
+// partitioned channel envelope snapshots travel in.
+#[path = "../../../target/fluxor/clustor-common/chan_seam.rs"]
+pub mod chan_seam;
+#[path = "../../../target/fluxor/clustor-common/committed_core.rs"]
+pub mod committed_core;
+#[path = "../../../target/fluxor/clustor-common/replica_facade.rs"]
+pub mod replica_facade;
+#[path = "../../../target/fluxor/clustor-common/wire_channels.rs"]
+pub mod wire_channels;
+
+/// The bytes of a partition's snapshot.
+#[path = "../../common/cores/snapshot_image_core.rs"]
+pub mod image;
 
 fluxor_rt::define_params! {
     ModuleState;
@@ -78,8 +94,17 @@ fluxor_rt::define_params! {
     // follower can hold a live slot at the same index and generation.
     // The origin id makes the match structural instead of probabilistic
     // — a replica that did not originate the proposal skips it outright.
-    1, self_id, u8, 0
-        => |s, d, len| { s.self_id = p_u8(d, len, 0, 0); };
+    //
+    // The same `self_id` `consensus` has. It also says which connections
+    // in the log were this node's: after a restart nobody else can end
+    // them, and this node does. Left out, the node reads as replica 0 and
+    // ends none.
+    1, self_id, u8, 255
+        => |s, d, len| {
+            let v = p_u8(d, len, 0, 255);
+            s.self_id_stated = v != 255;
+            s.self_id = if v == 255 { 0 } else { v };
+        };
 
     // Kafka time retention, in milliseconds. 0 (the default) means
     // "retain until the ring fills", which is the behaviour every
@@ -192,6 +217,7 @@ pub mod edge;
 
 mod consumers;
 pub mod correlate;
+mod session_ops;
 /// Exact replay across a handoff: the QSR2 tail, the import cursor rule
 /// and the outbound delivery ledger (`cores/session_replay_core.rs`).
 pub mod replay {
@@ -221,6 +247,15 @@ const _: () = assert!(term::REGISTER_LEN == wire::ACK_REGISTER_LEN);
 const _: () = assert!(term::APPLIED_LEN == wire::ACK_APPLIED_LEN);
 const _: () = assert!(term::EMIT_LEN == wire::ACK_EMIT_LEN);
 // A completion's failure status is a refusal status: one mapping fails both.
+const _: () = assert!(
+    refusal::REFUSED_THROTTLED == wire::CLIENT_REJECT_THROTTLED
+        && refusal::REFUSED_NOT_LEADER == wire::CLIENT_REJECT_NOT_LEADER
+        && refusal::REFUSED_STALE_EPOCH == wire::CLIENT_REJECT_STALE_EPOCH
+        && refusal::REFUSED_FALLBACK == wire::CLIENT_REJECT_FALLBACK
+        && refusal::REFUSED_TOO_LARGE == wire::CLIENT_REJECT_TOO_LARGE
+        && refusal::REFUSED_OUTCOME_UNKNOWN == wire::CLIENT_REJECT_OUTCOME_UNKNOWN
+        && refusal::REFUSED_NO_SPACE == wire::CLIENT_REJECT_NO_SPACE
+);
 const _: () = assert!(term::STATUS_SUPERSEDED == refusal::REFUSED_NOT_LEADER);
 const _: () = assert!(term::STATUS_UNKNOWN == refusal::REFUSED_OUTCOME_UNKNOWN);
 /// How often the open applied term runs are reported to `flow`. A run that
@@ -242,6 +277,7 @@ pub mod outbox;
 pub mod reply_hold;
 mod sessions;
 mod site;
+mod snap;
 pub mod store;
 pub mod worker;
 /// The site record (`QSS1`) and the cursors it carries, mounted beside the
@@ -266,7 +302,7 @@ const _: () = assert!(MAX_SESSIONS <= site_core::SITE_BOOK_SLOTS);
 /// shares cursor 0 rather than indexing out of bounds, which costs that
 /// partition the per-partition sequencing but never memory safety.
 const MAX_APPLY_PARTITIONS: usize = 64;
-const MAX_INFLIGHT_PER_SESSION: usize = 16;
+const MAX_INFLIGHT_PER_SESSION: usize = wire::MQTT5_RECEIVE_MAXIMUM as usize;
 /// The tenant every proposal this module originates is stamped with.
 ///
 /// The codec envelope on `codec_in` carries no listener or authenticated
@@ -519,6 +555,11 @@ fn user_props_block_len(buf: &[u8]) -> Option<usize> {
 /// PUBCOMP) per the QoS state machine.
 const OP_PUBLISH: u8 = 0;
 const OP_PUBREL: u8 = 1;
+/// An MQTT session's operations (`session_ops`).
+const OP_CONNECT: u8 = 4;
+const OP_SUBSCRIBE: u8 = 5;
+const OP_UNSUBSCRIBE: u8 = 6;
+const OP_DISCONNECT: u8 = 7;
 /// Kafka Produce awaiting quorum durability (ProduceResponse gating).
 #[cfg(any(feature = "kafka", feature = "amqp"))]
 const OP_KPRODUCE: u8 = 2;
@@ -763,6 +804,8 @@ struct ModuleState {
     /// This node's replica id (param 1). Stamped into proposals this
     /// node originates; see the `fluxor_rt::define_params!` block.
     self_id: u8,
+    /// Whether the graph gave it.
+    self_id_stated: bool,
     /// Kafka time-retention window; 0 disables it.
     kafka_retention_ms: u32,
     /// Non-zero enables key compaction.
@@ -829,12 +872,12 @@ struct ModuleState {
     out_messaging: i32,
     out_forward: i32,
     out_audit: i32,
-    out_metrics: i32,
     /// Cold-read request/reply to `durability`, for a Fetch whose offset
     /// has aged out of the in-memory ring.
     #[cfg(feature = "kafka")]
     out_wal_request: i32,
-    /// out[9]: `MSG_COMPACTION_FLOOR` to `durability.retention_floor`.
+    /// out[8]: `MSG_COMPACTION_FLOOR` and `MSG_APP_SNAPSHOT_INSTALLED` to
+    /// `durability` (see the manifest).
     out_retention_floor: i32,
     /// out[10]: committed entries that are not Quantum operations,
     /// forwarded verbatim for `control_plane` (see the manifest).
@@ -842,11 +885,8 @@ struct ModuleState {
     /// Records forwarded on `out_cp`, and the writes it refused.
     cp_forwarded: u32,
     cp_refused: u32,
-    /// Last floor published per raft partition, so an unchanged floor
-    /// is not re-sent every interval; `floor_sent_mask` says which
-    /// entries have been published at all, because a floor of 0 is a
-    /// real value ("keep everything"), not an unset one.
-    last_floor_sent: [u64; MAX_APPLY_PARTITIONS],
+    /// The raft partitions a floor has been published for: each is owed
+    /// one for as long as this node runs, whatever the store still holds.
     floor_sent_mask: u64,
     floor_emitted: u32,
     /// Publishes whose proposal channel refused the write.
@@ -936,8 +976,8 @@ struct ModuleState {
     hb_commit: u32,
     last_hb_ms: u64,
     /// CONNECT applies that found no slot for their stream and
-    /// allocated one: on the proposing node this means the transient
-    /// slot the CONNACK stood on was not the one the apply reconciled.
+    /// allocated one: every first CONNECT on a node that did not propose
+    /// it.
     apply_connect_no_prior: u32,
     pid_byte_credits: i32,
     follower_factor_q16: i32,
@@ -1067,6 +1107,17 @@ struct ModuleState {
     conn_bindings_evicted: u32,
     /// CONNECTs refused because the session's shard is served elsewhere.
     connects_redirected: u32,
+    /// CONNECTs answered with a refusal: malformed, no room, or not
+    /// committed.
+    connects_refused: u32,
+    /// Some session owes the log a DISCONNECT that found no room, and when
+    /// that was last tried (`session_ops`).
+    ends_waiting: bool,
+    ends_retried_ms: u64,
+    /// The SUBSCRIBE entry being applied over several steps, as
+    /// `(partition, index)`, and how many of its filters are done.
+    filters_at: (u16, u64),
+    filters_done: u16,
     /// MQTT completions dropped because the session generation they
     /// were registered under no longer occupies the slot.
     acks_stale_epoch: u32,
@@ -1097,12 +1148,8 @@ struct ModuleState {
     /// `in_entries`. Surfaces the substrate wiring: a zero here while
     /// commits are happening means the stream is not reaching apply.
     committed_entries_observed: u32,
-    /// Highest WAL index applied via `apply_committed_op`. Used to
-    /// detect forward-jumps in the `MSG_COMMITTED_ENTRY` index
-    /// sequence (snapshot install / leader log truncation) — see
-    /// `docs/architecture/apply_path.md §Apply-pipeline reset. Reset to the
-    /// new index after `apply_reset` clears state.
-    /// Last COMPLETED apply index, PER PARTITION.
+    /// Last COMPLETED apply index, PER PARTITION: the committed stream's
+    /// cursors (`snap`), dense, for those that compare a whole set of them.
     ///
     /// One engine hosts K raft groups whose logs each number from 1, and
     /// all of them feed this one `committed_in` stream. A single cursor
@@ -1132,11 +1179,11 @@ struct ModuleState {
     /// Raft index of the entry currently being applied. See the
     /// assignment site: `apply_index` is the last COMPLETED entry.
     applying_index: u64,
-    /// Count of apply-side resets observed since boot. Surfaced in
-    /// metrics so operators can correlate reset events with
-    /// snapshot installs / leader transfers.
-    apply_resets: u32,
-    last_metrics_ms: u64,
+    /// The committed stream's cursors, and the snapshots of each partition.
+    snap: snap::Snap,
+    /// When the once-a-second sweeps last ran.
+    last_tick_ms: u64,
+    ring: ring_metrics::RingClock,
 
     /// Client responses the codec bus refused, per output, written in
     /// order as it takes them (`reply_hold`): a response is never lost
@@ -1157,7 +1204,19 @@ struct ModuleState {
     out_buf: [u8; BUF_SIZE],
 }
 
-impl ModuleState {}
+impl ModuleState {
+    /// The raft partition of the entry being applied, plus one: how what it
+    /// leaves behind says which partition's snapshots hold it.
+    fn applying_from(&self) -> u8 {
+        self.applying_partition as u8 + 1
+    }
+}
+
+/// A topic partition as the producer table names it.
+#[cfg(feature = "kafka")]
+fn log_name(topic: &[u8], partition: u16) -> u64 {
+    wire::fnv1a_64(topic) ^ u64::from(partition).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
 
 fluxor_rt::module_facts! {
     state: ModuleState,
@@ -1215,12 +1274,12 @@ pub unsafe extern "C" fn module_new(
         s.out_codec = dev_channel_port(sys, 1, 1);
         // Declared after ctrl_in / ctrl_out: in[10] / out[12].
         s.in_front = dev_channel_port(sys, 0, 10);
-        s.out_front = dev_channel_port(sys, 1, 12);
-        s.out_site = dev_channel_port(sys, 1, 13);
+        s.out_front = dev_channel_port(sys, 1, 11);
+        s.out_site = dev_channel_port(sys, 1, 12);
         // The second anchor seam, declared last: in[11] / in[12] and
         // out[14] / out[15].
         s.in_codec2 = dev_channel_port(sys, 0, 11);
-        s.out_codec2 = dev_channel_port(sys, 1, 14);
+        s.out_codec2 = dev_channel_port(sys, 1, 13);
         s.sub_book.lost = [0; site_core::SITE_BOOK_SLOTS / 64];
         s.sub_book.lost_beyond = false;
         s.site_exported = 0;
@@ -1243,21 +1302,21 @@ pub unsafe extern "C" fn module_new(
         s.out_topic = dev_channel_port(sys, 1, 2);
         s.out_messaging = dev_channel_port(sys, 1, 3);
         s.out_forward = dev_channel_port(sys, 1, 4);
-        s.out_proposals_tagged = dev_channel_port(sys, 1, 7);
+        s.out_proposals_tagged = dev_channel_port(sys, 1, 6);
         s.out_audit = dev_channel_port(sys, 1, 5);
-        s.out_metrics = dev_channel_port(sys, 1, 6);
+        s.ring = ring_metrics::RingClock::new();
         // Declared LAST in the manifest, so these take the highest
         // indices and nothing above shifted.
         // retention_floor and cp_out are not Kafka's: every variant
         // forwards the control plane's entries and publishes its floor.
         // Left at zero in the mqtt variant they named channel 0.
-        s.out_retention_floor = dev_channel_port(sys, 1, 9);
-        s.out_cp = dev_channel_port(sys, 1, 10);
+        s.out_retention_floor = dev_channel_port(sys, 1, 8);
+        s.out_cp = dev_channel_port(sys, 1, 9);
         s.cp_forwarded = 0;
         s.cp_refused = 0;
         #[cfg(feature = "kafka")]
         {
-            s.out_wal_request = dev_channel_port(sys, 1, 8);
+            s.out_wal_request = dev_channel_port(sys, 1, 7);
             s.in_wal_reply = dev_channel_port(sys, 0, 8);
             s.cold = [ColdFetch::zero(); COLD_FETCH_SLOTS];
             s.next_cold_id = cold_id_base(s.worker_id) | 1;
@@ -1297,7 +1356,16 @@ pub unsafe extern "C" fn module_new(
         s.applied_notice_drops = 0;
         s.acks_superseded = 0;
         s.applying_index = 0;
-        s.apply_resets = 0;
+        s.connects_refused = 0;
+        s.ends_waiting = false;
+        s.ends_retried_ms = 0;
+        s.filters_at = (0, 0);
+        s.filters_done = 0;
+        snap::init(&mut s.snap);
+        // Declared last in the manifest.
+        s.snap.in_ctl = dev_channel_port(sys, 0, 13);
+        s.snap.out_export = dev_channel_port(sys, 1, 15);
+        s.snap.out_ack = s.out_retention_floor;
         // The allocation range must be in place before the table is
         // built: `clear` pushes each free slot in range onto the stack.
         let hi = if s.slot_count == 0 {
@@ -1313,12 +1381,17 @@ pub unsafe extern "C" fn module_new(
         }
         correlate::init(&mut s.correlate);
         correlate::set_namespace(&mut s.correlate, s.worker_id);
+        let mut seed = [0u8; 8];
+        if dev_csprng_fill(sys, seed.as_mut_ptr(), seed.len()) < 0 {
+            seed = dev_millis(sys).to_le_bytes();
+        }
+        correlate::seed(&mut s.correlate, u64::from_le_bytes(seed));
         worker::init(&mut s.worker, s.worker_id);
         // Declared last in the manifest: in[9] / out[11].
         s.worker.in_ctrl = dev_channel_port(sys, 0, 9);
-        s.worker.out_ctrl = dev_channel_port(sys, 1, 11);
+        s.worker.out_ctrl = dev_channel_port(sys, 1, 10);
         s.worker.in_ctrl2 = dev_channel_port(sys, 0, 12);
-        s.worker.out_ctrl2 = dev_channel_port(sys, 1, 15);
+        s.worker.out_ctrl2 = dev_channel_port(sys, 1, 14);
         store::init(&mut s.store);
         store::set_worker(&mut s.store, s.worker_id);
         reply_hold::init(&mut s.hold);
@@ -1708,9 +1781,9 @@ fn seat_has_room(s: &ModuleState, conn: u16) -> bool {
 
 /// Whether the codec envelope `buf` of type `mt` must wait before it is
 /// taken: its session is seated and has no room for the answer it may
-/// cause ([`seat_has_room`]), or it is a QoS 1/2 PUBLISH whose session
-/// must wait for an in-flight slot one of its commits will free
-/// (`gate::publish_waits`). A delivery envelope is read
+/// cause ([`seat_has_room`]), or it is a QoS 1/2 PUBLISH, or a PUBREL
+/// whose flow has no slot, whose session must wait for an in-flight slot
+/// one of its commits will free (`gate::publish_waits`). A delivery envelope is read
 /// through to the frame it carries. Read only: nothing is admitted,
 /// counted or allocated. Each condition clears without anything more
 /// from the client — a commit, or the anchor's horizon — so waiting
@@ -1752,16 +1825,17 @@ fn codec_waits(s: &ModuleState, mt: u8, buf: &[u8]) -> bool {
     }
     let (proto, pkt_type, flags) = (buf[at], buf[at + 1], buf[at + 2]);
     let qos = (flags >> 1) & 0x03;
-    if proto != PROTO_MQTT || pkt_type != PKT_PUBLISH || qos == 0 {
+    let takes_slot = (pkt_type == PKT_PUBLISH && qos != 0) || pkt_type == PKT_PUBREL;
+    if proto != PROTO_MQTT || !takes_slot {
         return false;
     }
     let Some(si) = sessions::find_by_conn(&s.sessions, conn_id) else {
         return false;
     };
-    // A QoS 2 retransmission of a flow already in flight needs no slot,
-    // and goes on to be answered.
+    // A QoS 2 retransmission, or the PUBREL, of a flow already in flight
+    // needs no slot, and goes on to be answered.
     let packet_id = u16::from_be_bytes([buf[at + 3], buf[at + 4]]);
-    if qos == 2 && sessions::inflight_find(&s.sessions, si, packet_id, INFLIGHT_PUB).is_some() {
+    if qos != 1 && sessions::inflight_find(&s.sessions, si, packet_id, INFLIGHT_PUB).is_some() {
         return false;
     }
     let mut flows = [gate::GateFlow::default(); MAX_INFLIGHT_PER_SESSION];
@@ -2011,6 +2085,9 @@ fn replay_apply_ledger(s: &mut ModuleState, p: &wire::PeeledQProp, start: usize,
                         s.sub_book.lose(si as u32);
                     }
                 }
+                let from = s.applying_from();
+                s.ledger
+                    .logged_by(p.tenant, d.stream_hash, d.packet_id, from);
             }
         }
         wire::QOP_DELIVER_ACK => {
@@ -2140,7 +2217,9 @@ unsafe fn log_deliver_ack(
 unsafe fn redeliver_owed(s: &mut ModuleState, sys: &SyscallTable, si: usize) -> u32 {
     let tenant = sessions::tenant(&s.sessions, si);
     let stream = sessions::stream_hash(&s.sessions, si);
-    let conn_id = sessions::conn_id(&s.sessions, si);
+    let Some(conn_id) = sessions::conn_id(&s.sessions, si) else {
+        return 0;
+    };
     let mut owed = [0usize; MAX_INFLIGHT_PER_SESSION];
     let n = s.ledger.owed(tenant, stream, &mut owed);
     let mut sent = 0u32;
@@ -2673,13 +2752,14 @@ unsafe fn handle_kafka_produce(s: &mut ModuleState, sys: &SyscallTable, now: u64
 ///   response fires once every partition has resolved;
 /// - an AMQP confirm-mode publish: Basic.Nack;
 /// - a Kafka OffsetCommit: its parked response is answered now with every
-///   partition failed (`REQUEST_TIMED_OUT`).
+///   partition failed (`REQUEST_TIMED_OUT`);
+/// - an MQTT CONNECT, SUBSCRIBE, UNSUBSCRIBE or the end of a connection:
+///   [`session_ops::fail`].
 ///
 /// # Safety
 /// `sys` must point at a live kernel syscall table.
 unsafe fn on_proposal_refused(s: &mut ModuleState, sys: &SyscallTable, r: refusal::Refusal) {
-    let Some((session_slot, packet_id, op)) = correlate::take(&mut s.correlate, r.correlation_id)
-    else {
+    let Some(op) = correlate::op_of(&s.correlate, r.correlation_id) else {
         return;
     };
     s.proposals_refused_raft = s.proposals_refused_raft.wrapping_add(1);
@@ -2698,6 +2778,15 @@ unsafe fn on_proposal_refused(s: &mut ModuleState, sys: &SyscallTable, r: refusa
         pos += fmt_u32_raw(line.as_mut_ptr().add(pos), s.proposals_refused_raft);
         dev_log(sys, 2, line.as_ptr(), pos);
     }
+    if session_ops::answered_at_apply(op) || op == OP_DISCONNECT {
+        let reason = refusal::mqtt_disconnect_reason(r.status);
+        session_ops::fail(s, sys, r.correlation_id, reason);
+        return;
+    }
+    let Some((session_slot, packet_id, _)) = correlate::take(&mut s.correlate, r.correlation_id)
+    else {
+        return;
+    };
     match op {
         OP_PUBLISH | OP_PUBREL => {
             let si = session_slot as usize;
@@ -2764,8 +2853,7 @@ unsafe fn fail_publisher_flow(
     } else {
         sessions::inflight_release(&mut s.sessions, si, ii);
     }
-    if sessions::is_active(&s.sessions, si) || sessions::is_transient(&s.sessions, si) {
-        let conn_id = sessions::conn_id(&s.sessions, si);
+    if let Some(conn_id) = sessions::conn_id(&s.sessions, si) {
         let reason = refusal::mqtt_disconnect_reason(status);
         emit_codec_response(s, sys, conn_id, PROTO_MQTT, PKT_DISCONNECT, 0, &[reason]);
     }
@@ -3232,6 +3320,9 @@ unsafe fn apply_kafka_produce(
         s.store.full = s.store.full.wrapping_add(1);
         return;
     };
+    let from = s.applying_from();
+    store::log_applied(&mut s.store, pi, from);
+    let log = log_name(&topic[..tl], partition);
 
     // Walk concatenated v2 batches: baseOffset(8) batchLength(4)
     // [leaderEpoch(4) magic(1) crc(4) attrs(2) lastOffsetDelta(4 @23)...].
@@ -3292,13 +3383,9 @@ unsafe fn apply_kafka_produce(
             records[bo + 56],
         ]);
         let last_seq = base_seq.saturating_add(nrec_minus1);
-        let verdict = s.idem.classify(
-            producer_id,
-            producer_epoch,
-            partition as u32,
-            base_seq,
-            last_seq,
-        );
+        let verdict = s
+            .idem
+            .classify(producer_id, producer_epoch, log, base_seq, last_seq);
         match verdict {
             kafka_idem::IdemVerdict::Duplicate { base_offset } => {
                 // The producer retried a batch we already have. NOT
@@ -3373,13 +3460,9 @@ unsafe fn apply_kafka_produce(
             // Record ONLY after the append landed. Recording an append
             // that failed would make the producer's retry look like a
             // duplicate and be dropped without ever being stored.
-            s.idem.commit(
-                producer_id,
-                producer_epoch,
-                partition as u32,
-                last_seq,
-                offset as i64,
-            );
+            s.idem
+                .commit(producer_id, producer_epoch, log, last_seq, offset as i64);
+            s.idem.applied_from(producer_id, log, from);
         }
         bo += total;
     }
@@ -3422,6 +3505,8 @@ fn apply_amqp_publish(s: &mut ModuleState, body: &[u8], now_ms: u64) {
     let Some(pi) = store::find_or_create(&mut s.store, &rk[..rl], 0) else {
         return;
     };
+    let from = s.applying_from();
+    store::log_applied(&mut s.store, pi, from);
     let pl = payload.len();
     let pp = payload.as_ptr();
     let pay = unsafe { core::slice::from_raw_parts(pp, pl) };
@@ -5061,13 +5146,15 @@ unsafe fn handle_kafka_offset_fetch(s: &mut ModuleState, sys: &SyscallTable, ple
 
 // ── Generic connection teardown ─────────────────────────────────────────────
 
-/// Release every piece of state keyed to a now-closed connection. Driven
-/// by MSG_SESSION_DISCONNECT (peer_router socket close → codec → here).
-/// Protocol-neutral by construction: it walks the conn-keyed tables and
-/// drops matching entries. MQTT sessions are intentionally NOT touched —
-/// their teardown (will firing, session-expiry) runs on the apply-side
-/// keep-alive path so the durable semantics are preserved.
-fn handle_conn_disconnect(s: &mut ModuleState, conn_id: u16) {
+/// Release every piece of state keyed to a now-closed connection, whichever
+/// protocol it spoke (MSG_CONN_CLOSED: peer_router socket close → codec →
+/// here). An MQTT session's end goes through the log, which keeps or drops
+/// it and sends its Will (`session_ops::connection_lost`).
+///
+/// # Safety
+/// `sys` must point at a live kernel syscall table.
+unsafe fn handle_conn_disconnect(s: &mut ModuleState, sys: &SyscallTable, conn_id: u16) {
+    session_ops::connection_lost(s, sys, conn_id);
     // Releases both this conn's AMQP push consumers and its Kafka group
     // memberships. The former stops the delivery pump emitting
     // Basic.Deliver to a conn_id a different client may now own
@@ -5267,7 +5354,31 @@ unsafe fn amqp_delivery_pump(s: &mut ModuleState, sys: &SyscallTable) {
     }
 }
 
-/// True when every output an apply handler can write to has room.
+/// The most one committed entry writes on the topic bus: the publish it
+/// carries, or the Will it fires with the session drop beside it. A publish
+/// frame is never longer than the entry that held it.
+const APPLY_TOPIC_ROOM: usize = {
+    let publish = wire::ENVELOPE_HDR + wire::RAFT_ENTRY_MAX;
+    let will = 2 * wire::ENVELOPE_HDR + 9 + MAX_WILL_TOPIC + MAX_WILL_PAYLOAD + 4;
+    if publish > will {
+        publish
+    } else {
+        will
+    }
+};
+
+/// Whether `chan` takes `len` bytes now. Writable alone says only that a
+/// byte would fit, and a frame is written whole or not at all. An unwired
+/// output holds nothing back.
+///
+/// # Safety
+/// `sys` must point at a live kernel syscall table.
+unsafe fn has_room(sys: &SyscallTable, chan: i32, len: usize) -> bool {
+    chan < 0 || dev_channel_writable(sys, chan) >= len as i32
+}
+
+/// True when every output an apply handler can write to has room for what
+/// one entry writes there.
 ///
 /// The apply path asks `messaging` for dedup checks, retained writes and
 /// offline ops — through the outbox, which must have room for an entry's
@@ -5282,22 +5393,20 @@ unsafe fn amqp_delivery_pump(s: &mut ModuleState, sys: &SyscallTable) {
 /// `sys` must point at a live kernel syscall table.
 unsafe fn outputs_ready_for_apply(s: &ModuleState, sys: &SyscallTable) -> bool {
     // SAFETY: caller guarantees `sys` is live.
-    unsafe {
-        for chan in [s.out_topic, s.out_cp] {
-            if chan < 0 {
-                continue;
-            }
-            let poll = (sys.channel_poll)(chan, 0x02);
-            if poll <= 0 || (poll as u32 & 0x02) == 0 {
-                return false;
-            }
-        }
-    }
+    let edges = unsafe {
+        has_room(sys, s.out_topic, APPLY_TOPIC_ROOM)
+            && has_room(
+                sys,
+                s.out_cp,
+                wire::ENVELOPE_HDR + wire::COMMITTED_ENTRY_HDR + wire::RAFT_ENTRY_MAX,
+            )
+    };
     // What it asks of `messaging` waits in the outbox, which must have
     // room for an entry's worth; a SUBSCRIBE files a retained read, and a
     // QoS 1/2 PUBLISH a stash, which must never be refused: a stash frees
     // on its verdict and the topic bus, never on a client.
-    messaging_room(s, APPLY_ROOM)
+    edges
+        && messaging_room(s, APPLY_ROOM)
         && s.mflow.reads_free() > 0
         && correlate::stash_free(&s.correlate) > 0
 }
@@ -5758,11 +5867,11 @@ unsafe fn finalise_stash(s: &mut ModuleState, sys: &SyscallTable, stash_idx: usi
             //   [session_generation:u32 LE][retain:u8][topic_len:u16 BE]
             //   [topic][user_props_count:u8][per prop ...][payload]
             // Build the MSG_TOPIC_PUBLISH envelope topic_engine expects:
-            //   [tenant:u32 LE][qos:u8][_pad:u8][topic_len:u16 LE][topic]
+            //   [tenant:u32 LE][qos:u8][from:u8][topic_len:u16 LE][topic]
             //   [user_props_count:u8][per prop ...][payload]
             // The tenant is `TENANT_UNRESOLVED` (below).
             let stash_env = correlate::stash_env(&s.correlate, stash_idx);
-            let pub_qos = stash_env[0];
+            let pub_qos = stash_env[0] & 0x03;
             let topic_len = u16::from_be_bytes([stash_env[16], stash_env[17]]) as usize;
             if 18 + topic_len + 1 > env_len {
                 correlate::stash_release(&mut s.correlate, stash_idx);
@@ -5791,7 +5900,7 @@ unsafe fn finalise_stash(s: &mut ModuleState, sys: &SyscallTable, stash_idx: usi
             let tenant: TenantId = TENANT_UNRESOLVED;
             s.out_buf[0..4].copy_from_slice(&tenant.to_le_bytes());
             s.out_buf[4] = pub_qos;
-            s.out_buf[5] = 0;
+            s.out_buf[5] = correlate::stash_from(&s.correlate, stash_idx);
             s.out_buf[6..8].copy_from_slice(&(topic_len as u16).to_le_bytes());
             // topic + user_props + payload sit contiguous in the stash
             // starting at offset 18; a single copy reproduces the
@@ -5873,6 +5982,7 @@ unsafe fn enqueue_offline(s: &mut ModuleState, sys: &SyscallTable, session_slot:
     body[4..6].copy_from_slice(&(env_len as u16).to_le_bytes());
     body[6..total].copy_from_slice(env);
     to_messaging(s, sys, wire::MSG_OFFLINE_ENQUEUE, &body[..total]);
+    snap::note_queued(s, session_slot, env);
 }
 
 /// `try_deliver` for a messaging REPLY (an offline drain, a retained
@@ -5889,7 +5999,8 @@ unsafe fn try_deliver_reply(s: &mut ModuleState, sys: &SyscallTable, env: &[u8])
         let slot = u32::from_le_bytes([env[0], env[1], env[2], env[3]]) as usize;
         if slot < MAX_SESSIONS
             && sessions::is_active(&s.sessions, slot)
-            && worker::is_frozen(&s.worker, sessions::conn_id(&s.sessions, slot))
+            && sessions::conn_id(&s.sessions, slot)
+                .is_some_and(|conn| worker::is_frozen(&s.worker, conn))
         {
             s.worker.frozen_drops = s.worker.frozen_drops.wrapping_add(1);
             return DeliverResult::Dropped;
@@ -5897,6 +6008,10 @@ unsafe fn try_deliver_reply(s: &mut ModuleState, sys: &SyscallTable, env: &[u8])
     }
     try_deliver(s, sys, env)
 }
+
+/// On the QoS byte of a `MSG_TOPIC_DELIVER` envelope: what a new
+/// subscription found retained, sent with RETAIN set (MQTT 3.1.1 §3.3.1.3).
+const DLV_RETAINED: u8 = 0x10;
 
 /// A delivery's origin as the park records it.
 const fn park_code(from: order::From) -> u8 {
@@ -6057,7 +6172,15 @@ unsafe fn try_deliver(s: &mut ModuleState, sys: &SyscallTable, env: &[u8]) -> De
         }
         return DeliverResult::Dropped;
     }
-    let conn_id = sessions::conn_id(&s.sessions, session_slot);
+    // Its connection has ended and the DISCONNECT has not committed yet:
+    // offline already, as that commit will make it.
+    let Some(conn_id) = sessions::conn_id(&s.sessions, session_slot) else {
+        if sessions::ends_with_connection(&s.sessions, session_slot) {
+            return DeliverResult::Dropped;
+        }
+        enqueue_offline(s, sys, session_slot as u32, env);
+        return DeliverResult::Delivered;
+    };
     // Exported and not yet detached — or just resumed and settling:
     // park it, keyed by the slot the session keeps; the importing
     // worker's settle drain replays the queue in order.
@@ -6187,7 +6310,7 @@ unsafe fn try_deliver(s: &mut ModuleState, sys: &SyscallTable, env: &[u8]) -> De
         payload_len,
     );
 
-    let flags = sub_qos << 1;
+    let flags = (sub_qos << 1) | u8::from(env[4] & DLV_RETAINED != 0);
     let mut body = [0u8; BUF_SIZE];
     body[..body_len].copy_from_slice(&s.out_buf[..body_len]);
     let emitted = offer_codec_response(
@@ -6294,59 +6417,6 @@ fn apply_slot(partition_id: u16) -> usize {
     (partition_id as usize).min(MAX_APPLY_PARTITIONS - 1)
 }
 
-/// Apply-pipeline reset (docs/architecture/apply_path.md §Apply-pipeline reset).
-/// Wipes every apply-derived arena in `session_processor`, fast-forwards
-/// `apply_index` to `reset_index`, and emits `MSG_APPLY_RESET_FANOUT` on
-/// each downstream bus so topic_engine and messaging's dedup / retained /
-/// offline components clear their own state. Until snapshot install
-/// ships, state is rebuilt purely from `MSG_COMMITTED_ENTRY` events at
-/// or above `reset_index`.
-///
-/// # Safety
-/// Caller must hold an exclusive `&mut ModuleState` and supply a valid
-/// `&SyscallTable`.
-unsafe fn apply_reset(
-    s: &mut ModuleState,
-    sys: &SyscallTable,
-    partition_id: u16,
-    reset_index: u64,
-) {
-    s.apply_resets = s.apply_resets.wrapping_add(1);
-
-    // The message store is purely apply-derived: wipe and let replay
-    // repopulate (logical offsets are deterministic in log order).
-    store::reset_parts(&mut s.store);
-
-    // Clear apply-derived session state. Propose-side transient slots
-    // (admission state held between CONNECT receipt and QOP_CONNECT
-    // apply) are also wiped — after a reset, the leader-local view
-    // matches the substrate's view, which means any pending CONNECT
-    // is lost. Clients reconnect; that's the documented failover
-    // semantic.
-    for i in 0..MAX_SESSIONS {
-        sessions::clear(&mut s.sessions, i);
-        s.sub_book.clear(i as u32);
-        sessions::clear_flow(&mut s.sessions, i);
-    }
-    s.session_count = 0;
-    correlate::reset(&mut s.correlate);
-    // The wipe is global — every arena above is shared across partitions —
-    // so every cursor must restart too, or a partition whose cursor
-    // survived would skip the entries needed to rebuild what was just
-    // cleared. Only the partition that triggered the reset fast-forwards.
-    s.apply_index = [0; MAX_APPLY_PARTITIONS];
-    s.apply_index[apply_slot(partition_id)] = reset_index;
-
-    // Fan the reset out to downstream modules. `out_topic` covers
-    // topic_engine; `out_messaging` covers messaging's dedup, retained and
-    // offline components (they share the messaging bus, demuxing by
-    // msg_type). Each downstream handler is "wipe everything" until
-    // snapshot install lands.
-    let body = reset_index.to_le_bytes();
-    try_emit(sys, s.out_topic, wire::MSG_APPLY_RESET_FANOUT, &body);
-    to_messaging(s, sys, wire::MSG_APPLY_RESET_FANOUT, &body);
-}
-
 // ── Apply-side dispatcher (docs/architecture/apply_path.md §Apply-side dispatch) ─────
 //
 // Routes peeled canonical Quantum proposals to per-op handlers. Each
@@ -6416,14 +6486,18 @@ unsafe fn apply_committed_op(
     body_start: usize,
     body_end: usize,
     now: u64,
-) {
+) -> bool {
     match p.op {
         wire::QOP_CONNECT => {
-            apply_qop_connect(s, sys, p.tenant, body_start, body_end, now, p.session_slot)
+            session_ops::apply_connect(s, sys, p.tenant, body_start, body_end, now);
         }
-        wire::QOP_DISCONNECT => apply_qop_disconnect(s, sys, p.tenant, body_start, body_end, now),
-        wire::QOP_SUBSCRIBE => apply_qop_subscribe(s, sys, p.tenant, body_start, body_end),
-        wire::QOP_UNSUBSCRIBE => apply_qop_unsubscribe(s, sys, p.tenant, body_start, body_end),
+        wire::QOP_DISCONNECT => {
+            session_ops::apply_disconnect(s, sys, p.tenant, body_start, body_end, now);
+        }
+        wire::QOP_SUBSCRIBE | wire::QOP_UNSUBSCRIBE => {
+            let subscribe = p.op == wire::QOP_SUBSCRIBE;
+            return session_ops::apply_filters(s, sys, p, subscribe, body_start, body_end);
+        }
         wire::QOP_PUBREL => apply_qop_pubrel(s, sys, p.tenant, body_start, body_end),
         wire::QOP_PUBLISH => apply_qop_publish(s, sys, p.tenant, body_start, body_end, p.version),
         // Committed Kafka batches / AMQP messages land in the apply-side
@@ -6480,6 +6554,14 @@ unsafe fn apply_committed_op(
                             part,
                             off,
                         );
+                        let from = s.applying_from();
+                        consumers::offset_applied(
+                            &mut s.consumers,
+                            &group[..gl],
+                            &topic[..tl],
+                            part,
+                            from,
+                        );
                     }
                 }
             }
@@ -6516,6 +6598,8 @@ unsafe fn apply_committed_op(
                                 s.kafka_group_gen_dropped =
                                     s.kafka_group_gen_dropped.wrapping_add(1);
                             }
+                            let from = s.applying_from();
+                            consumers::group_applied(&mut s.consumers, &group[..gl], from);
                         }
                     }
                 }
@@ -6543,310 +6627,21 @@ unsafe fn apply_committed_op(
                     ) {
                         s.kafka_group_gen_dropped = s.kafka_group_gen_dropped.wrapping_add(1);
                     }
+                    let from = s.applying_from();
+                    consumers::group_applied(&mut s.consumers, &group[..gl], from);
                 }
             }
         }
         // QOP_RETAINED_CLEAR has no propose-side emitter yet.
         _ => {}
     }
-}
-
-/// Apply-side handler for QOP_CONNECT. Promotes a transient slot
-/// (leader path) or builds a fresh durable record (follower / replay
-/// path), bumps `session_generation`, and fans out the
-/// `MSG_SESSION_DROP` / `MSG_OFFLINE_RECONNECT` notices to downstream
-/// modules, so every node observes the same downstream effects.
-///
-/// # Safety
-/// Caller must hold an exclusive `&mut ModuleState`, supply a valid
-/// `&SyscallTable`, and guarantee `body_start <= body_end <= s.in_buf.len()`.
-unsafe fn apply_qop_connect(
-    s: &mut ModuleState,
-    sys: &SyscallTable,
-    tenant: TenantId,
-    body_start: usize,
-    body_end: usize,
-    _now: u64,
-    // Slot the PROPOSE side bound this connection to. Leader-local, so
-    // it cannot be used for slot resolution on a follower or replay —
-    // which is exactly why the apply path re-derives the slot from
-    // `stream_hash` instead of trusting this one.
-    _propose_slot: u32,
-) {
-    if body_end < body_start {
-        return;
-    }
-    let body_len = body_end - body_start;
-    // Minimum: clean_start(1) + keep_alive(2) + stream_hash(8) + cid_len(2) + protocol(1) = 14
-    if body_len < 14 {
-        return;
-    }
-    let clean_start = s.in_buf[body_start] != 0;
-    let keep_alive_s =
-        u16::from_be_bytes([s.in_buf[body_start + 1], s.in_buf[body_start + 2]]) as u32;
-    let stream_hash = u64::from_le_bytes([
-        s.in_buf[body_start + 3],
-        s.in_buf[body_start + 4],
-        s.in_buf[body_start + 5],
-        s.in_buf[body_start + 6],
-        s.in_buf[body_start + 7],
-        s.in_buf[body_start + 8],
-        s.in_buf[body_start + 9],
-        s.in_buf[body_start + 10],
-    ]);
-    let cid_len =
-        u16::from_be_bytes([s.in_buf[body_start + 11], s.in_buf[body_start + 12]]) as usize;
-    if body_len < 14 + cid_len {
-        return;
-    }
-    let protocol = s.in_buf[body_start + 13 + cid_len];
-
-    // Will section (additive trailer; older proposals omit the
-    // will_flag byte entirely and we treat that as `will_present == 0`).
-    let will_flag_off = body_start + 14 + cid_len;
-    let mut will_present = false;
-    let mut will_qos: u8 = 0;
-    let mut will_retain: u8 = 0;
-    let mut will_delay_s: u32 = 0;
-    let mut will_topic_off = 0usize;
-    let mut will_topic_len = 0usize;
-    let mut will_payload_off = 0usize;
-    let mut will_payload_len = 0usize;
-    // Tail-of-Will offset (== first byte after the Will section, or
-    // immediately after `will_flag` when no Will is present). The
-    // session_expiry trailer reads from here.
-    let mut post_will_off = will_flag_off + 1;
-    if body_end > will_flag_off && s.in_buf[will_flag_off] != 0 {
-        // 1 (qos) + 1 (retain) + 4 (delay_s) + 2 (topic_len) = 8, then topic
-        // bytes + 2 (payload_len) + payload bytes.
-        let q_off = will_flag_off + 1;
-        if q_off + 8 <= body_end {
-            will_qos = s.in_buf[q_off];
-            will_retain = s.in_buf[q_off + 1];
-            will_delay_s = u32::from_le_bytes([
-                s.in_buf[q_off + 2],
-                s.in_buf[q_off + 3],
-                s.in_buf[q_off + 4],
-                s.in_buf[q_off + 5],
-            ]);
-            let wt_len_off = q_off + 6;
-            will_topic_len =
-                u16::from_be_bytes([s.in_buf[wt_len_off], s.in_buf[wt_len_off + 1]]) as usize;
-            will_topic_off = wt_len_off + 2;
-            let wp_len_off = will_topic_off + will_topic_len;
-            if wp_len_off + 2 <= body_end && will_topic_len <= MAX_WILL_TOPIC {
-                will_payload_len =
-                    u16::from_be_bytes([s.in_buf[wp_len_off], s.in_buf[wp_len_off + 1]]) as usize;
-                will_payload_off = wp_len_off + 2;
-                if will_payload_off + will_payload_len <= body_end
-                    && will_payload_len <= MAX_WILL_PAYLOAD
-                {
-                    will_present = true;
-                    post_will_off = will_payload_off + will_payload_len;
-                }
-            }
-        }
-    }
-
-    // SessionExpiryInterval trailer (additive; older proposals stop
-    // before it and the field defaults to 0 → "expire on disconnect").
-    let session_expiry_s = if post_will_off + 4 <= body_end {
-        u32::from_le_bytes([
-            s.in_buf[post_will_off],
-            s.in_buf[post_will_off + 1],
-            s.in_buf[post_will_off + 2],
-            s.in_buf[post_will_off + 3],
-        ])
-    } else {
-        0
-    };
-
-    // ReceiveMaximum trailer (additive after session_expiry_s; older
-    // proposals stop here and the field defaults to 0 → "no cap").
-    let post_expiry_off = post_will_off + 4;
-    let receive_maximum = if post_expiry_off + 2 <= body_end {
-        u16::from_le_bytes([s.in_buf[post_expiry_off], s.in_buf[post_expiry_off + 1]])
-    } else {
-        0
-    };
-
-    // Look up by durable identity. On the leader, the propose-side
-    // will have parked a transient=1 slot for this stream_hash; on a
-    // follower or post-restart replay, no slot exists yet.
-    let prior = sessions::find_by_stream(&s.sessions, tenant, stream_hash);
-    let was_transient = match prior {
-        Some(i) => sessions::is_transient(&s.sessions, i),
-        None => false,
-    };
-    let was_persisted = match prior {
-        Some(i) => sessions::is_persisted(&s.sessions, i),
-        None => false,
-    };
-    let was_active = match prior {
-        Some(i) => sessions::is_active(&s.sessions, i),
-        None => false,
-    };
-    let session_idx = if let Some(i) = prior {
-        Some(i)
-    } else {
-        s.apply_connect_no_prior = s.apply_connect_no_prior.wrapping_add(1);
-        sessions::allocate(&mut s.sessions)
-    };
-    let Some(i) = session_idx else {
-        return;
-    };
-
-    // clean_start with a prior slot wipes subscription / inflight /
-    // prefetch state. Emit MSG_SESSION_DROP unconditionally on
-    // clean_start so topic_engine's view stays consistent across
-    // leader and followers (topic_engine tolerates spurious drops).
-    if clean_start && prior.is_some() {
-        let drop_body = (i as u32).to_le_bytes();
-        try_emit(sys, s.out_topic, wire::MSG_SESSION_DROP, &drop_body);
-        s.sub_book.clear(i as u32);
-        // Only wipe local operational state when taking over a genuinely
-        // pre-existing session. When `prior` is this same CONNECT's
-        // propose-side transient slot (the leader path — propose-side
-        // already performed this reset at admission), the inflight
-        // accumulated since belongs to QoS 1+ publishes admitted after
-        // the optimistic CONNACK but before this QOP_CONNECT committed.
-        // Wiping those here strands their PUBACKs: the durability ack
-        // returns from the ack component but find_inflight_dir misses, so the
-        // publisher hangs forever. This races in only under concurrent
-        // first-publish bursts, which is why single-client load never hit
-        // it. See docs/architecture/apply_path.md.
-        if !was_transient {
-            sessions::reset_delivery_state(&mut s.sessions, i);
-            sessions::clear_flow(&mut s.sessions, i);
-        }
-    }
-
-    // MQTT 5 §3.1.3.2.2: a fresh CONNECT taking over an existing
-    // Session cancels any pending Will-Delay publication. Clear
-    // regardless of clean_start — the new connection inherits or
-    // replaces the prior Will, so the deferred fire from the
-    // previous disconnect must not run.
-    if prior.is_some() {
-        sessions::set_will_deadline(&mut s.sessions, i, 0);
-    }
-
-    // Durable identity + parameters (idempotent on the leader where
-    // propose-side already set most of these on the transient slot).
-    sessions::commit_connect(
-        &mut s.sessions,
-        i,
-        sessions::ConnectParams {
-            tenant,
-            stream_hash,
-            shard: session_shard(
-                tenant,
-                &s.in_buf[body_start + 13..body_start + 13 + cid_len],
-                stream_hash,
-            ),
-            protocol,
-            clean_start,
-            keep_alive_ms: keep_alive_s.saturating_mul(1000),
-        },
-    );
-
-    // A session that starts afresh — no slot survived its last
-    // incarnation, so its generation restarts at 1 — would file dedupe
-    // keys `(stream, 1, packet_id)` the last incarnation already filed:
-    // a client reconnecting with the same id, and a clean-session client
-    // numbering its packets from 1 again, had its first QoS 1+ PUBLISH
-    // read as a duplicate, acknowledged and never delivered. The forget
-    // goes out on the same outbox as this session's checks, from apply
-    // on every node, so it lands ahead of them.
-    if sessions::generation(&s.sessions, i) == 1 {
-        let mut forget = [0u8; wire::DEDUP_FORGET_LEN];
-        forget[0..4].copy_from_slice(&tenant.to_le_bytes());
-        forget[4..12].copy_from_slice(&stream_hash.to_le_bytes());
-        to_messaging(s, sys, wire::MSG_DEDUP_FORGET, &forget);
-    }
-
-    if was_transient {
-        // Leader path: propose-side admitted, apply now makes it durable.
-        if !was_active {
-            s.session_count = s.session_count.wrapping_add(1);
-        }
-        sessions::mark_active(&mut s.sessions, i);
-    } else if !was_active && !clean_start {
-        // Follower / replay path under !clean_start: park the durable
-        // record so a future reconnect on this node can resurrect it.
-        // `commit_connect` has already made the record present, which is
-        // what a clean-start follower relies on — it has no socket to be
-        // active for and nothing to park, but its QoS 2 flows still need
-        // to find the session.
-        sessions::mark_persisted(&mut s.sessions, i);
-    }
-
-    // Resurrecting a persisted session under !clean_start: drain the
-    // offline queue, on the node the client connected to (where the
-    // session is active). A follower's slot is persisted, and a drain
-    // there would only re-park every envelope where it was.
-    if !clean_start && was_persisted {
-        // Subscriber-side inflight cannot be redelivered — the slot
-        // records no reference to the message — so releasing
-        // it is strictly better than holding it: held, it keeps
-        // counting toward ReceiveMaximum until the cap is reached and
-        // the subscriber can never receive again. The messages are
-        // already lost either way; this at least keeps the session
-        // alive. Counted, so the loss is visible rather than silent.
-        let dropped = sessions::release_sub_inflight(&mut s.sessions, i, INFLIGHT_SUB);
-        if dropped > 0 {
-            s.sub_inflight_dropped_on_resume =
-                s.sub_inflight_dropped_on_resume.wrapping_add(dropped);
-        }
-        if sessions::is_active(&s.sessions, i) {
-            want_drain(s, i as u32);
-        }
-    }
-
-    // Will-message state (MQTT 3.1.1 §3.1.2.5). A fresh CONNECT
-    // *replaces* the prior Will (even if the new CONNECT has no Will
-    // — clearing is the correct behaviour per §3.1.2.5). `apply_qop_
-    // disconnect` fires this publish when the reason isn't CLEAN.
-    if will_present {
-        let mut wt = [0u8; MAX_WILL_TOPIC];
-        let mut wp = [0u8; MAX_WILL_PAYLOAD];
-        core::ptr::copy_nonoverlapping(
-            s.in_buf.as_ptr().add(will_topic_off),
-            wt.as_mut_ptr(),
-            will_topic_len,
-        );
-        core::ptr::copy_nonoverlapping(
-            s.in_buf.as_ptr().add(will_payload_off),
-            wp.as_mut_ptr(),
-            will_payload_len,
-        );
-        sessions::set_will(
-            &mut s.sessions,
-            i,
-            will_qos,
-            will_retain != 0,
-            will_delay_s.saturating_mul(1000),
-            &wt[..will_topic_len],
-            &wp[..will_payload_len],
-        );
-    } else {
-        sessions::clear_will(&mut s.sessions, i);
-    }
-
-    // Session expiry policy stays attached to the slot for the duration
-    // of this CONNECT. The apply-side disconnect path consults it; the
-    // metrics-tick sweep purges persisted slots whose deadline elapses.
-    sessions::set_session_expiry(&mut s.sessions, i, session_expiry_s);
-    // ReceiveMaximum caps how many concurrent unacked QoS 1+ deliveries
-    // try_deliver will push to this subscriber. 0 means "no cap".
-    sessions::set_receive_maximum(&mut s.sessions, i, receive_maximum);
-
-    s.applied = s.applied.wrapping_add(1);
+    true
 }
 
 /// Emit the stored Will-message for `tenant`'s slot `i` as an
 /// apply-side `MSG_TOPIC_PUBLISH` (and `MSG_RETAINED_WRITE` if the
 /// retain flag is set). Used by both the immediate-fire path in
-/// `apply_qop_disconnect` (`will_delay_ms == 0`) and the deferred-fire
+/// `session_ops::apply_disconnect` (`will_delay_ms == 0`) and the deferred-fire
 /// sweep (`pending_will_fire_at_ms` due). Doesn't clear the Will
 /// fields — callers handle slot bookkeeping.
 ///
@@ -6859,13 +6654,15 @@ unsafe fn fire_will(s: &mut ModuleState, sys: &SyscallTable, tenant: TenantId, i
     };
     let (topic_len, payload_len) = (will.topic_len, will.payload_len);
     let (pub_qos, retain) = (will.qos, will.retain);
+    // Carried by the log of the session it was left with.
+    let from = sessions::partition(&s.sessions, i).map_or(0, |p| p + 1);
     let mut will_topic = [0u8; MAX_WILL_TOPIC];
     let mut will_payload = [0u8; MAX_WILL_PAYLOAD];
     sessions::will_topic_into(&s.sessions, i, &mut will_topic);
     sessions::will_payload_into(&s.sessions, i, &mut will_payload);
     // MSG_TOPIC_PUBLISH envelope shape (matches apply_qop_publish QoS 0
     // path so topic_engine fan-out is identical):
-    //   [tenant:u32 LE][pub_qos:u8][_pad:u8][topic_len:u16 LE]
+    //   [tenant:u32 LE][pub_qos:u8][from:u8][topic_len:u16 LE]
     //   [topic][user_props_count:u8][payload]
     // Will-fired publishes carry no user properties (the Will
     // properties in CONNECT are not stored on the Session), so the
@@ -6874,7 +6671,7 @@ unsafe fn fire_will(s: &mut ModuleState, sys: &SyscallTable, tenant: TenantId, i
     if dlv_total <= s.out_buf.len() {
         s.out_buf[0..4].copy_from_slice(&tenant.to_le_bytes());
         s.out_buf[4] = pub_qos;
-        s.out_buf[5] = 0;
+        s.out_buf[5] = from;
         s.out_buf[6..8].copy_from_slice(&(topic_len as u16).to_le_bytes());
         core::ptr::copy_nonoverlapping(
             will_topic.as_ptr(),
@@ -6898,8 +6695,9 @@ unsafe fn fire_will(s: &mut ModuleState, sys: &SyscallTable, tenant: TenantId, i
     // ordinary retained PUBLISH (item 2's wire format).
     if retain {
         let topic_hash = wire::fnv1a_64(&will_topic[..topic_len]);
-        let rwrite_len = 4 + 8 + 2 + topic_len + 4 + payload_len;
+        let rwrite_len = 4 + 8 + 2 + topic_len + 4 + payload_len + 1;
         if rwrite_len <= s.out_buf.len() {
+            s.out_buf[rwrite_len - 1] = from;
             s.out_buf[0..4].copy_from_slice(&tenant.to_le_bytes());
             s.out_buf[4..12].copy_from_slice(&topic_hash.to_le_bytes());
             s.out_buf[12..14].copy_from_slice(&(topic_len as u16).to_le_bytes());
@@ -6920,323 +6718,64 @@ unsafe fn fire_will(s: &mut ModuleState, sys: &SyscallTable, tenant: TenantId, i
     }
 }
 
-/// Apply-side handler for QOP_DISCONNECT. Locates the slot via
-/// `(tenant, stream_hash)`, deactivates it, and either parks the
-/// durable record (`clean_start=false` session) or drops the slot
-/// entirely (`clean_start=true`). Followers run the same logic so
-/// their session table stays in lockstep with the leader's.
+/// File a subscription with topic_engine (`wire::MSG_TOPIC_SUBSCRIBE`),
+/// under this worker, as carried by the raft partition `from` names.
 ///
 /// # Safety
-/// Caller must hold an exclusive `&mut ModuleState`, supply a valid
-/// `&SyscallTable`, and guarantee `body_start <= body_end <= s.in_buf.len()`.
-unsafe fn apply_qop_disconnect(
+/// `sys` must be the live kernel syscall table.
+#[expect(clippy::too_many_arguments, reason = "one record's fields, by value")]
+unsafe fn emit_subscribe(
     s: &mut ModuleState,
     sys: &SyscallTable,
     tenant: TenantId,
-    body_start: usize,
-    body_end: usize,
-    now: u64,
+    session_slot: u32,
+    stream_hash: StreamHash,
+    qos: u8,
+    from: u8,
+    filter: &[u8],
 ) {
-    if body_end < body_start {
+    let total = 12 + filter.len() + 9;
+    if total > s.out_buf.len() {
         return;
     }
-    let body_len = body_end - body_start;
-    if body_len < 9 {
-        return;
-    }
-    let reason = s.in_buf[body_start];
-    let stream_hash = u64::from_le_bytes([
-        s.in_buf[body_start + 1],
-        s.in_buf[body_start + 2],
-        s.in_buf[body_start + 3],
-        s.in_buf[body_start + 4],
-        s.in_buf[body_start + 5],
-        s.in_buf[body_start + 6],
-        s.in_buf[body_start + 7],
-        s.in_buf[body_start + 8],
-    ]);
-    let Some(i) = sessions::find_by_stream(&s.sessions, tenant, stream_hash) else {
-        return;
-    };
-    // The slot has been taken over: a CONNECT for the same client id
-    // was admitted after this disconnect was proposed and is waiting
-    // for its own commit. The connection this entry ends is already
-    // gone from the slot; closing it now would end the NEW
-    // connection's session under it — a client that disconnects and
-    // reconnects at once (one `mosquitto_pub` per message) then
-    // publishes into nothing. The takeover's own CONNECT commit
-    // carries the session forward.
-    if sessions::is_transient(&s.sessions, i) {
-        s.applied = s.applied.wrapping_add(1);
-        return;
-    }
-
-    // Will-message handling (MQTT 3.1.1 §3.1.2.5 / MQTT 5 §3.1.3.2):
-    // any non-CLEAN reason — keep-alive timeout, forced admin
-    // teardown, in future TCP-reset detection — fires the stored Will
-    // on behalf of the client. A clean DISCONNECT packet discards the
-    // Will without publishing. MQTT 5 adds a Will Delay Interval
-    // (§3.1.3.2.2): the broker MUST wait `will_delay_ms` before
-    // publishing, OR until the Session ends, whichever comes first.
-    // A reconnect within the delay window cancels the Will entirely.
-    if reason != wire::QDISC_REASON_CLEAN && sessions::will_present(&s.sessions, i) {
-        let will_delay_ms = sessions::will_delay_ms(&s.sessions, i);
-        if will_delay_ms == 0 {
-            // No delay — fire now and consume the slot's Will state.
-            fire_will(s, sys, tenant, i);
-            sessions::clear_will(&mut s.sessions, i);
-            sessions::clear_will(&mut s.sessions, i);
-        } else {
-            // Schedule a deferred fire. The sweep walks
-            // `pending_will_fire_at_ms` once per second. Cap the
-            // deadline at the session-end deadline so an in-flight
-            // session_expiry purge can't outlast the Will: §3.1.3.2.2
-            // says publish OR end-of-session, whichever first.
-            let fire_at = now.saturating_add(will_delay_ms as u64);
-            let expiry_s = sessions::session_expiry_s(&s.sessions, i);
-            let session_end = if expiry_s == u32::MAX {
-                u64::MAX
-            } else if expiry_s == 0 {
-                // session_expiry=0 means the session ends at network
-                // disconnect; the Will must publish before the slot
-                // is dropped. Cap at `now` so the sweep fires it on
-                // the next tick (effectively immediate) — clamps to
-                // the spec's "whichever first" guarantee.
-                now
-            } else {
-                now.saturating_add((expiry_s as u64).saturating_mul(1000))
-            };
-            sessions::set_will_deadline(&mut s.sessions, i, fire_at.min(session_end));
-            // DO NOT clear will_* fields — the sweep needs them.
-        }
-    } else {
-        // CLEAN disconnect (or no Will): the Will is consumed without
-        // publishing per §3.1.2.5.
-        sessions::clear_will(&mut s.sessions, i);
-        sessions::clear_will(&mut s.sessions, i);
-        sessions::set_will_deadline(&mut s.sessions, i, 0);
-    }
-
-    let was_active = sessions::is_active(&s.sessions, i);
-    let was_clean = sessions::clean_start(&s.sessions, i);
-    // MQTT 5 §3.1.2.11.2: session_expiry_s == 0 means the session
-    // ends at network disconnect even when clean_start=false. Treat
-    // it the same as a clean session here so we don't pay the cost
-    // of carrying a slot that the sweep would purge on the next tick
-    // anyway.
-    let expire_now = sessions::session_expiry_s(&s.sessions, i) == 0;
-    if was_active {
-        s.session_count = s.session_count.saturating_sub(1);
-    }
-    if was_clean || expire_now {
-        // Clean session OR session_expiry==0: drop everything so the
-        // slot is fully free.
-        sessions::clear_flow(&mut s.sessions, i);
-        sessions::close(&mut s.sessions, i, false, now);
-        let drop_body = (i as u32).to_le_bytes();
-        try_emit(sys, s.out_topic, wire::MSG_SESSION_DROP, &drop_body);
-        s.sub_book.clear(i as u32);
-    } else {
-        // Persistent session: park the slot for matching reconnect.
-        // Stamp `disconnected_at_ms` so the expiry sweep can purge
-        // the slot once `now > disconnected_at + session_expiry`.
-        // `session_expiry_s == u32::MAX` makes the sweep skip the
-        // slot — that's the propose-side normalisation for MQTT 3.1.1
-        // clean_session=0.
-        sessions::close(&mut s.sessions, i, true, now);
-    }
-    s.applied = s.applied.wrapping_add(1);
+    s.out_buf[0..4].copy_from_slice(&tenant.to_le_bytes());
+    s.out_buf[4..8].copy_from_slice(&session_slot.to_le_bytes());
+    s.out_buf[8] = qos;
+    // The worker holding the session: topic_engine delivers to its port
+    // (MSG_TOPIC_MOVE re-points it when the session moves).
+    s.out_buf[9] = s.worker_id;
+    s.out_buf[10..12].copy_from_slice(&(filter.len() as u16).to_le_bytes());
+    core::ptr::copy_nonoverlapping(
+        filter.as_ptr(),
+        s.out_buf.as_mut_ptr().add(12),
+        filter.len(),
+    );
+    let tail = 12 + filter.len();
+    s.out_buf[tail..tail + 8].copy_from_slice(&stream_hash.to_le_bytes());
+    s.out_buf[tail + 8] = from;
+    try_emit(
+        sys,
+        s.out_topic,
+        wire::MSG_TOPIC_SUBSCRIBE,
+        &s.out_buf[..total],
+    );
 }
 
-/// Apply-side handler for QOP_SUBSCRIBE. Looks up the local session
-/// slot by `(tenant, stream_hash)`, emits `MSG_TOPIC_SUBSCRIBE` to
-/// topic_engine keyed to the local slot index, and triggers retained
-/// delivery for the matching topic.
+/// What session slot `si` was owed goes with the session that ended there:
+/// its offline queue, what is asked of `messaging` for it, and what it has
+/// parked. The slot's next session is another client's.
 ///
 /// # Safety
-/// Caller must hold an exclusive `&mut ModuleState`, supply a valid
-/// `&SyscallTable`, and guarantee `body_start <= body_end <= s.in_buf.len()`.
-unsafe fn apply_qop_subscribe(
-    s: &mut ModuleState,
-    sys: &SyscallTable,
-    tenant: TenantId,
-    body_start: usize,
-    body_end: usize,
-) {
-    if body_end < body_start {
-        return;
-    }
-    let body_len = body_end - body_start;
-    // [req_qos:u8][stream_hash:u64 LE][topic_len:u16 BE][topic]
-    if body_len < 1 + 8 + 2 {
-        return;
-    }
-    let req_qos = s.in_buf[body_start];
-    let stream_hash = u64::from_le_bytes([
-        s.in_buf[body_start + 1],
-        s.in_buf[body_start + 2],
-        s.in_buf[body_start + 3],
-        s.in_buf[body_start + 4],
-        s.in_buf[body_start + 5],
-        s.in_buf[body_start + 6],
-        s.in_buf[body_start + 7],
-        s.in_buf[body_start + 8],
-    ]);
-    let topic_len =
-        u16::from_be_bytes([s.in_buf[body_start + 9], s.in_buf[body_start + 10]]) as usize;
-    if body_len < 11 + topic_len {
-        return;
-    }
-    let topic_off = body_start + 11;
-
-    // A subscription is recorded on the TOPIC's PRG as well as the
-    // session's.
-    //
-    // Publishes route by topic, so the node that must MATCH a
-    // subscription against a publish is the topic's owner. Recording
-    // only where the session lives leaves that node with nothing to
-    // match, and at `prg_count > 1` the two are usually different
-    // nodes — so the subscriber receives nothing.
-    //
-    // This handler is apply-side and runs on every replica, so the
-    // topic's owner reaches this point too; it simply has no local
-    // session slot. `session_slot` is therefore `SESSION_SLOT_REMOTE`
-    // there, and `stream_hash` — which the proposal already carries — is
-    // what names the subscriber across nodes.
-    let local_session = sessions::find_by_stream(&s.sessions, tenant, stream_hash);
-    let owns_topic = s.view.owns_shard(wire::shard_mqtt_topic(
-        tenant,
-        &s.in_buf[topic_off..topic_off + topic_len],
-    ));
-    // Recorded on BOTH the topic's owner and the session's owner, and
-    // nowhere else. Each needs it for a different half of the delivery:
-    // the topic's owner is where publishes arrive and must MATCH, and
-    // the session's owner is the only node that can actually write to
-    // the subscriber's socket. At `prg_count == 1` they are the same
-    // node and the two conditions collapse into one.
-    if !owns_topic && local_session.is_none() {
-        return;
-    }
-    let session_slot = match local_session {
-        Some(i) => i as u32,
-        None => SESSION_SLOT_REMOTE,
-    };
-    if let Some(i) = local_session {
-        // The worker's own book of the subscription, for a site export.
-        let filter = core::slice::from_raw_parts(s.in_buf.as_ptr().add(topic_off), topic_len);
-        s.sub_book.subscribe(i as u32, req_qos, filter);
-    }
-
-    // MSG_TOPIC_SUBSCRIBE body:
-    //   [tenant:u32 LE][session_slot:u32 LE][req_qos:u8][worker:u8]
-    //   [topic_len:u16 LE][topic][stream_hash:u64 LE]
-    // `stream_hash` is appended LAST so the prefix is byte-identical to
-    // the shape topic_engine already parsed.
-    let sub_len = 4 + 4 + 1 + 1 + 2 + topic_len + 8;
-    if sub_len <= s.out_buf.len() {
-        s.out_buf[0..4].copy_from_slice(&tenant.to_le_bytes());
-        s.out_buf[4..8].copy_from_slice(&session_slot.to_le_bytes());
-        s.out_buf[8] = req_qos;
-        // The worker holding the session: topic_engine delivers to its
-        // port (MSG_TOPIC_MOVE re-points it when the session moves).
-        s.out_buf[9] = s.worker_id;
-        s.out_buf[10..12].copy_from_slice(&(topic_len as u16).to_le_bytes());
-        let src = s.in_buf.as_ptr().add(topic_off);
-        s.out_buf[12 + topic_len..12 + topic_len + 8].copy_from_slice(&stream_hash.to_le_bytes());
-        let dst = s.out_buf.as_mut_ptr().add(12);
-        core::ptr::copy_nonoverlapping(src, dst, topic_len);
-        try_emit(
-            sys,
-            s.out_topic,
-            wire::MSG_TOPIC_SUBSCRIBE,
-            &s.out_buf[..sub_len],
-        );
-    }
-
-    // Retained delivery, for a subscriber this worker serves: its retained
-    // read is filed (`mflow`) and asked of `messaging` with the credit the
-    // park can give it, as many times as it takes — `messaging` answers at
-    // most that many matching entries and says where its scan stopped. Each
-    // answer is run through `try_deliver` with its own delivery envelope.
-    if let Some(i) = local_session.filter(|_| s.out_messaging >= 0) {
-        if sessions::is_active(&s.sessions, i) {
-            let pattern = core::slice::from_raw_parts(s.in_buf.as_ptr().add(topic_off), topic_len);
-            if !s
-                .mflow
-                .read_add(i as u32, stream_hash, tenant, req_qos, pattern)
-            {
-                s.retained_reads_refused = s.retained_reads_refused.wrapping_add(1);
-            }
+/// `sys` must be the live kernel syscall table.
+unsafe fn end_deliveries(s: &mut ModuleState, sys: &SyscallTable, si: usize) {
+    let slot = si as u32;
+    to_messaging(s, sys, wire::MSG_OFFLINE_RELEASE, &slot.to_le_bytes());
+    s.mflow.release(slot);
+    for k in 0..PENDING_DLV_SLOTS {
+        if correlate::dlv_for_slot(&s.correlate, k, slot) {
+            correlate::dlv_release(&mut s.correlate, k);
         }
     }
-
-    s.applied = s.applied.wrapping_add(1);
-}
-
-/// Apply-side handler for QOP_UNSUBSCRIBE. Emits `MSG_TOPIC_UNSUBSCRIBE`
-/// to topic_engine keyed to the local slot index.
-///
-/// # Safety
-/// Caller must hold an exclusive `&mut ModuleState`, supply a valid
-/// `&SyscallTable`, and guarantee `body_start <= body_end <= s.in_buf.len()`.
-unsafe fn apply_qop_unsubscribe(
-    s: &mut ModuleState,
-    sys: &SyscallTable,
-    tenant: TenantId,
-    body_start: usize,
-    body_end: usize,
-) {
-    if body_end < body_start {
-        return;
-    }
-    let body_len = body_end - body_start;
-    // [stream_hash:u64 LE][topic_len:u16 BE][topic]
-    if body_len < 8 + 2 {
-        return;
-    }
-    let stream_hash = u64::from_le_bytes([
-        s.in_buf[body_start],
-        s.in_buf[body_start + 1],
-        s.in_buf[body_start + 2],
-        s.in_buf[body_start + 3],
-        s.in_buf[body_start + 4],
-        s.in_buf[body_start + 5],
-        s.in_buf[body_start + 6],
-        s.in_buf[body_start + 7],
-    ]);
-    let topic_len =
-        u16::from_be_bytes([s.in_buf[body_start + 8], s.in_buf[body_start + 9]]) as usize;
-    if body_len < 10 + topic_len {
-        return;
-    }
-    let topic_off = body_start + 10;
-    let Some(i) = sessions::find_by_stream(&s.sessions, tenant, stream_hash) else {
-        return;
-    };
-    let session_slot = i as u32;
-    {
-        let filter = core::slice::from_raw_parts(s.in_buf.as_ptr().add(topic_off), topic_len);
-        s.sub_book.unsubscribe(session_slot, filter);
-    }
-
-    // MSG_TOPIC_UNSUBSCRIBE body:
-    //   [tenant:u32 LE][session_slot:u32 LE][topic_len:u16 LE][topic]
-    let unsub_len = 4 + 4 + 2 + topic_len;
-    if unsub_len <= s.out_buf.len() {
-        s.out_buf[0..4].copy_from_slice(&tenant.to_le_bytes());
-        s.out_buf[4..8].copy_from_slice(&session_slot.to_le_bytes());
-        s.out_buf[8..10].copy_from_slice(&(topic_len as u16).to_le_bytes());
-        let src = s.in_buf.as_ptr().add(topic_off);
-        let dst = s.out_buf.as_mut_ptr().add(10);
-        core::ptr::copy_nonoverlapping(src, dst, topic_len);
-        try_emit(
-            sys,
-            s.out_topic,
-            wire::MSG_TOPIC_UNSUBSCRIBE,
-            &s.out_buf[..unsub_len],
-        );
-    }
-    s.applied = s.applied.wrapping_add(1);
 }
 
 /// Apply-side handler for QOP_PUBREL. Records the committed QoS 2
@@ -7301,7 +6840,14 @@ unsafe fn apply_qop_pubrel(
     };
     let ii = match sessions::inflight_find(&s.sessions, i, packet_id, INFLIGHT_PUB) {
         Some(ii) => Some(ii),
-        None => sessions::inflight_add(&mut s.sessions, i, packet_id, QOS_2, INFLIGHT_PUB),
+        None => sessions::inflight_admit(
+            &mut s.sessions,
+            i,
+            packet_id,
+            QOS_2,
+            INFLIGHT_PUB,
+            INFLIGHT_PUB,
+        ),
     };
     // The epoch the flow opened under names its dedupe record. The
     // logged value is authoritative: it is what the PUBLISH keyed on,
@@ -7350,64 +6896,68 @@ unsafe fn apply_qop_pubrel(
 /// nothing to read — the failure is silent, because an empty fetch and
 /// a caught-up fetch look identical.
 ///
-/// OPT-IN, and deliberately so. With no retention policy configured the
-/// broker needs every record it has ever applied, so an honest floor
-/// would be "compact nothing" — which would grow the WAL without bound
-/// on every deployment that never asked for retention. No policy, no
-/// floor: `retention_floor_allows` permits any snapshot when the floor
-/// set is empty, which is exactly today's behaviour.
+/// With no retention policy (`kafka_retention_ms` 0) every record is kept,
+/// so the floor stays below the oldest one and the log of a partition that
+/// carries Kafka records grows until a policy is set. A partition that
+/// carries none is bounded by its snapshots alone.
 ///
 /// One floor per raft partition. Raft indexes are per-log — each
 /// partition numbers from 1 — and every anchor records the partition
 /// that carried it, so the floor for a partition is computed over that
 /// partition's anchors alone and published on the partitioned envelope
-/// to exactly that partition's WAL.
+/// to exactly that partition's WAL. Sent on every tick, moved or not: the
+/// WAL counts a floor it has not heard for `floor_republish_ms` as missing,
+/// and a floor of 0 ("keep everything") is as real a value as any.
 ///
 /// # Safety
 /// Caller must supply a valid `&SyscallTable` per the module ABI.
 #[cfg(feature = "kafka")]
 unsafe fn publish_retention_floor(s: &mut ModuleState, sys: &SyscallTable) {
-    if s.out_retention_floor < 0 || s.kafka_retention_ms == 0 {
-        return;
+    let mut owed = store::raft_partitions_seen(&s.store) | s.floor_sent_mask;
+    while owed != 0 {
+        let partition = owed.trailing_zeros() as u16;
+        owed &= owed - 1;
+        publish_floor(s, sys, partition);
     }
-    let mut seen = store::raft_partitions_seen(&s.store);
-    while seen != 0 {
-        let partition = seen.trailing_zeros() as u16;
-        seen &= seen - 1;
-        let slot = apply_slot(partition);
-        let Some(oldest) = store::oldest_needed_raft_index(&s.store, partition) else {
-            continue;
-        };
-        // The highest index safe to compact at is one BELOW the oldest
-        // still needed. An off-by-one here deletes the very entry a
-        // cold read is about to want.
-        let floor = oldest.saturating_sub(1);
-        // A floor of 0 is NOT "nothing to say" — it is "I need everything
-        // from index 1, so nothing may be retired". Hence a sent mask
-        // rather than reading an initial 0 as already-published.
-        if s.floor_sent_mask & (1u64 << slot) != 0 && floor == s.last_floor_sent[slot] {
-            continue;
-        }
-        let poll = (sys.channel_poll)(s.out_retention_floor, 0x02);
-        if poll <= 0 || (poll as u32 & 0x02) == 0 {
-            return;
-        }
-        let mut buf = [0u8; 10];
-        buf[0..2].copy_from_slice(&partition.to_le_bytes());
-        buf[2..10].copy_from_slice(&floor.to_le_bytes());
-        if wire::channel_write_partitioned(
-            sys,
-            s.out_retention_floor,
-            partition,
-            wire::MSG_COMPACTION_FLOOR,
-            &buf,
-        ) > 0
-        {
-            s.last_floor_sent[slot] = floor;
-            s.floor_sent_mask |= 1u64 << slot;
-            s.floor_emitted = s.floor_emitted.wrapping_add(1);
-        }
+}
+
+/// Publish raft partition `partition`'s floor, if a Kafka record in its log
+/// has ever needed one. `false` when the channel refused it: the caller may
+/// not let that log be trimmed yet.
+///
+/// # Safety
+/// `sys` must be the live kernel syscall table.
+#[cfg(feature = "kafka")]
+unsafe fn publish_floor(s: &mut ModuleState, sys: &SyscallTable, partition: u16) -> bool {
+    let bit = 1u64 << apply_slot(partition);
+    if s.out_retention_floor < 0
+        || (store::raft_partitions_seen(&s.store) | s.floor_sent_mask) & bit == 0
+    {
+        return true;
     }
+    // The highest index safe to compact at is one BELOW the oldest still
+    // needed: an off-by-one here deletes the very entry a cold read is
+    // about to want. A store that needs nothing of this log needs nothing
+    // up to what it has applied, and has not yet seen the rest.
+    let floor = match store::oldest_needed_raft_index(&s.store, partition) {
+        Some(oldest) => oldest.saturating_sub(1),
+        None => s.apply_index[apply_slot(partition)],
+    };
+    let mut buf = [0u8; 10];
+    buf[0..2].copy_from_slice(&partition.to_le_bytes());
+    buf[2..10].copy_from_slice(&floor.to_le_bytes());
+    let sent = wire::channel_write_partitioned(
+        sys,
+        s.out_retention_floor,
+        partition,
+        wire::MSG_COMPACTION_FLOOR,
+        &buf,
+    ) > 0;
+    if sent {
+        s.floor_sent_mask |= bit;
+        s.floor_emitted = s.floor_emitted.wrapping_add(1);
+    }
+    sent
 }
 
 /// Apply-side handler for QOP_PUBLISH. For QoS 0, builds
@@ -7443,6 +6993,7 @@ unsafe fn apply_qop_publish(
         return;
     }
     let pub_qos = s.in_buf[body_start] & 0x03;
+    let first_send = s.in_buf[body_start] & wire::PUBLISH_FIRST_SEND != 0;
     let packet_id = u16::from_be_bytes([s.in_buf[body_start + 1], s.in_buf[body_start + 2]]);
     let stream_hash = u64::from_le_bytes([
         s.in_buf[body_start + 3],
@@ -7509,7 +7060,21 @@ unsafe fn apply_qop_publish(
             let ii = match sessions::inflight_find(&s.sessions, i, packet_id, INFLIGHT_PUB) {
                 Some(ii) => Some(ii),
                 None => {
-                    sessions::inflight_add(&mut s.sessions, i, packet_id, pub_qos, INFLIGHT_PUB)
+                    let ii = sessions::inflight_admit(
+                        &mut s.sessions,
+                        i,
+                        packet_id,
+                        pub_qos,
+                        INFLIGHT_PUB,
+                        INFLIGHT_PUB,
+                    );
+                    // This entry IS the commit, and no registration here
+                    // will report it: a publisher that retransmits is owed
+                    // its PUBREC from now.
+                    if let Some(ii) = ii {
+                        sessions::inflight_mark_rec_sent(&mut s.sessions, i, ii);
+                    }
+                    ii
                 }
             };
             if let Some(ii) = ii {
@@ -7517,6 +7082,34 @@ unsafe fn apply_qop_publish(
                 // record is keyed by, and a reconnect mid-transaction
                 // moves the session's own epoch on.
                 sessions::inflight_set_generation(&mut s.sessions, i, ii, session_generation);
+                let was = sessions::inflight_view(&s.sessions, i, ii);
+                if first_send && was.is_some_and(|v| v.phase == QOS2_PUBREL) {
+                    // The last message under this packet id is complete,
+                    // which only its own node is told (PUBCOMP).
+                    sessions::inflight_set_phase(&mut s.sessions, i, ii, QOS2_PUBLISH);
+                    sessions::inflight_mark_rec_sent(&mut s.sessions, i, ii);
+                } else if session_generation != sessions::generation(&s.sessions, i)
+                    && was.is_some_and(|v| !v.rec_sent)
+                {
+                    // Its client has connected again since it was sent: the
+                    // completion that would send the PUBREC is the old
+                    // connection's, so it goes out from here.
+                    sessions::inflight_mark_rec_sent(&mut s.sessions, i, ii);
+                    let pid = packet_id.to_be_bytes();
+                    if let Some(conn) = sessions::conn_id(&s.sessions, i) {
+                        // Unsent, the client's own resend asks for it.
+                        emit_codec_reply(
+                            s,
+                            sys,
+                            conn,
+                            PROTO_MQTT,
+                            PKT_PUBREC,
+                            0,
+                            &pid,
+                            Reply::Kept,
+                        );
+                    }
+                }
             }
         }
     }
@@ -7561,7 +7154,10 @@ unsafe fn apply_qop_publish(
     // entry and recording its phase are one write rather than two
     // independently-droppable ones. Recording is monotone, so replay and
     // retries land on the same phase.
-    let mut check = [0u8; wire::DEDUP_KEY_LEN + 1];
+    let from = s.applying_from();
+    let mut check = [0u8; wire::DEDUP_CHECK_LEN];
+    check[wire::DEDUP_KEY_LEN + 1] = from;
+    check[wire::DEDUP_KEY_LEN + 2] = u8::from(first_send);
     check[..wire::DEDUP_KEY_LEN].copy_from_slice(&dkey);
     check[wire::DEDUP_KEY_LEN] = if pub_qos == 2 {
         QOS2_PUBLISH
@@ -7574,7 +7170,7 @@ unsafe fn apply_qop_publish(
         // with no dedupe round-trip.
         // MSG_TOPIC_PUBLISH wire shape (matches what topic_engine
         // reads):
-        //   [tenant:u32 LE][pub_qos:u8][_pad:u8][topic_len:u16 LE]
+        //   [tenant:u32 LE][pub_qos:u8][from:u8][topic_len:u16 LE]
         //   [topic][user_props_count:u8][per prop ...][payload]
         // For V1 entries `up_len == 0` and we emit a single zero byte
         // for the count — topic_engine and the down-stream
@@ -7585,7 +7181,7 @@ unsafe fn apply_qop_publish(
         if topic_pub_len <= s.out_buf.len() {
             s.out_buf[0..4].copy_from_slice(&tenant.to_le_bytes());
             s.out_buf[4] = pub_qos;
-            s.out_buf[5] = 0;
+            s.out_buf[5] = from;
             s.out_buf[6..8].copy_from_slice(&(topic_len as u16).to_le_bytes());
             let topic_dst = 8;
             core::ptr::copy_nonoverlapping(
@@ -7637,6 +7233,7 @@ unsafe fn apply_qop_publish(
             {
                 let env = core::slice::from_raw_parts(s.in_buf.as_ptr().add(body_start), body_len);
                 correlate::stash_set_env(&mut s.correlate, stash_idx, env);
+                correlate::stash_set_from(&mut s.correlate, stash_idx, from);
                 correlate::stash_mark_durable(&mut s.correlate, stash_idx);
                 to_messaging(s, sys, wire::MSG_DEDUP_CHECK, &check);
             }
@@ -7648,12 +7245,13 @@ unsafe fn apply_qop_publish(
     if retain {
         // MSG_RETAINED_WRITE body (extended for inline payload storage):
         //   [tenant:u32 LE][topic_hash:u64 LE][topic_len:u16 LE][topic_bytes]
-        //   [payload_len:u32 LE][payload_bytes]
+        //   [payload_len:u32 LE][payload_bytes][from:u8]
         // the retained store keeps topic + payload inline so the
         // read-back path can echo them straight to session_processor's
         // MSG_TOPIC_DELIVER builder without a separate content store.
-        let rwrite_len = 4 + 8 + 2 + topic_len + 4 + payload_len;
+        let rwrite_len = 4 + 8 + 2 + topic_len + 4 + payload_len + 1;
         if rwrite_len <= s.out_buf.len() {
+            s.out_buf[rwrite_len - 1] = from;
             s.out_buf[0..4].copy_from_slice(&tenant.to_le_bytes());
             s.out_buf[4..12].copy_from_slice(&topic_hash.to_le_bytes());
             s.out_buf[12..14].copy_from_slice(&(topic_len as u16).to_le_bytes());
@@ -7675,6 +7273,44 @@ unsafe fn apply_qop_publish(
     }
 
     s.applied = s.applied.wrapping_add(1);
+}
+
+/// What this module reports on the telemetry ring. The second half are the
+/// signals to see rising before they become an outage: apply backing up
+/// behind a full output, completions for a slot that has moved on,
+/// assignments the substrate owes, proposals it refused, completions that
+/// were not the committed entry, and applied-run notices lost (must stay 0). The manifest lists
+/// these names, in this order.
+fn samples(s: &ModuleState) -> [ring_metrics::Sample; 16] {
+    [
+        ring_metrics::gauge("sessions", i64::from(s.session_count)),
+        ring_metrics::counter("connects", i64::from(s.connects)),
+        ring_metrics::counter("disconnects", i64::from(s.disconnects)),
+        ring_metrics::counter("publishes", i64::from(s.publishes)),
+        ring_metrics::counter("entries_applied", i64::from(s.applied)),
+        ring_metrics::counter("proposals_emitted", i64::from(s.proposals_emitted)),
+        ring_metrics::counter("acks_emitted", i64::from(s.acks_emitted)),
+        ring_metrics::counter("qos2_rec", i64::from(s.qos2_rec)),
+        ring_metrics::counter("qos2_rel", i64::from(s.qos2_rel)),
+        ring_metrics::counter("qos2_comp", i64::from(s.qos2_comp)),
+        ring_metrics::counter("apply_output_stalls", i64::from(s.apply_output_stalls)),
+        ring_metrics::counter("acks_stale_epoch", i64::from(s.acks_stale_epoch)),
+        ring_metrics::counter("correlations_overdue", i64::from(s.correlations_overdue)),
+        ring_metrics::counter("proposals_refused", i64::from(s.proposals_refused_raft)),
+        ring_metrics::counter("acks_superseded", i64::from(s.acks_superseded)),
+        ring_metrics::counter("applied_notice_drops", i64::from(s.applied_notice_drops)),
+    ]
+}
+
+/// Idempotent producers: retries that would have been appended twice, and
+/// batches lost to a sequence gap or a fenced epoch (never routine). The manifest lists
+/// these names, in this order.
+#[cfg(feature = "kafka")]
+fn kafka_samples(s: &ModuleState) -> [ring_metrics::Sample; 2] {
+    [
+        ring_metrics::counter("kafka_idem_duplicates", i64::from(s.kafka_idem_duplicates)),
+        ring_metrics::counter("kafka_idem_rejected", i64::from(s.kafka_idem_rejected)),
+    ]
 }
 
 /// PIC module ABI entry: run one scheduler step against this instance.
@@ -7813,6 +7449,10 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
             let codec_budget = if s.prop_hold_len > 0 { 0 } else { 32 };
             for _ in 0..codec_budget {
+                // One of this step's proposals is held now: as above.
+                if s.prop_hold_len > 0 {
+                    break;
+                }
                 // Set below for the one envelope that is a coordinator
                 // call, read by every answer it makes.
                 s.coord_reply = false;
@@ -7900,7 +7540,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     if mt == wire::MSG_CONN_CLOSED && plen >= 2 {
                         let c = env_conn_id(&s.in_buf);
                         reply_hold::forget_coord(&mut s.hold, c);
-                        handle_conn_disconnect(s, c);
+                        consumers::release_conn(&mut s.consumers, c);
                         continue;
                     }
                 }
@@ -7944,10 +7584,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 // Transport connection-closed notice (payload `[conn_id:u16 LE]`,
                 // forwarded by any codec on socket close). Distinct from
                 // MSG_SESSION_DISCONNECT, which is the MQTT DISCONNECT
-                // *packet* and must reach the MQTT handler below. Release
-                // conn-keyed state for the non-MQTT protocols; MQTT
-                // sessions keep their apply-side keep-alive / will-fire
-                // lifecycle.
+                // *packet* and must reach the MQTT handler below.
                 if mt == wire::MSG_CONN_CLOSED && plen >= 2 {
                     // From an anchor it ends the binding as well, in order
                     // behind the client's last frames (`worker::client_gone`).
@@ -7957,7 +7594,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     reply_hold::forget_conn(&mut s.hold, c);
                     reply_hold::settle(&mut s.disc_owed, c);
                     if !worker::client_gone(s, sys, c) {
-                        handle_conn_disconnect(s, c);
+                        handle_conn_disconnect(s, sys, c);
                     }
                     continue;
                 }
@@ -8020,485 +7657,11 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     }
                     wire::MSG_SESSION_CONNECT => {
                         s.connects = s.connects.wrapping_add(1);
-                        // MQTT CONNECT envelope from `protocol::mqtt`:
-                        //   [proto_ver:u8][clean_start:u8][keep_alive:u16 BE]
-                        //   [session_expiry:u32 LE][recv_max:u16 LE]
-                        //   [cid_len:u16 BE][cid bytes][...]
-                        //
-                        // docs/architecture/apply_path.md splits
-                        // CONNECT handling:
-                        //   • Propose-side (here): admission routing — bind
-                        //     conn_id to a *transient* slot, send CONNACK
-                        //     optimistically, encode QOP_CONNECT, propose.
-                        //   • Apply-side (committed_in dispatcher): make the
-                        //     slot durable, emit MSG_SESSION_DROP /
-                        //     MSG_OFFLINE_RECONNECT to downstream modules.
-                        //
-                        // Operational mutations (inflight reset on clean_start,
-                        // last_activity_ms tracking, keep_alive_ms) stay
-                        // propose-side because they gate the post-CONNACK
-                        // packet burst before QOP_CONNECT can apply.
-                        let clean_start = if body.len() >= 2 { body[1] != 0 } else { true };
-                        let cid_len = if body.len() >= 12 {
-                            u16::from_be_bytes([body[10], body[11]]) as usize
-                        } else {
-                            0
-                        };
-                        let cid_present = cid_len > 0 && body.len() >= 12 + cid_len;
-                        let stream_hash = if cid_present {
-                            wire::fnv1a_64(&body[12..12 + cid_len])
-                        } else {
-                            // Empty client_id (allowed under clean_start) — derive a
-                            // unique stream_hash from the conn_id so two anonymous
-                            // clients don't collapse to the same session.
-                            wire::fnv1a_64(&conn_id.to_le_bytes())
-                        };
-
-                        // MQTT keep_alive (seconds) is parsed by `protocol::mqtt`
-                        // into bytes 2..4 BE. 0 means "no keep-alive" per
-                        // MQTT 3.1.1 §3.1.2.10.
-                        let keep_alive_s = if body.len() >= 4 {
-                            u16::from_be_bytes([body[2], body[3]]) as u32
-                        } else {
-                            0
-                        };
-                        // TENANCY GAP: CONNECT arrival — no session exists
-                        // yet, and the codec envelope carries no listener
-                        // or authenticated identity for the tenant to come
-                        // from. See `TENANT_UNRESOLVED`.
-                        let tenant: TenantId = TENANT_UNRESOLVED;
-                        // The session's placement, by `(tenant, client_id)`.
-                        // The same derivation runs where the CONNECT is
-                        // applied, so every node keys the session alike.
-                        let session_shard = session_shard(
-                            tenant,
-                            if cid_present {
-                                &body[12..12 + cid_len]
-                            } else {
-                                &[]
-                            },
-                            stream_hash,
-                        );
-
-                        // Placement, BEFORE the optimistic CONNACK.
-                        //
-                        // A session's state belongs to the PRG owning
-                        // its shard. If that is not this node, the
-                        // proposal would be refused by the ownership
-                        // gate — but the optimistic CONNACK has already
-                        // told the client it is connected by then, so
-                        // the client proceeds to SUBSCRIBE against a
-                        // session that will never exist. Silently
-                        // accepting a connection whose state cannot be
-                        // stored is the worst of the options.
-                        //
-                        // MQTT has its own redirect, so this needs no
-                        // proxy for the same reason Kafka's half did
-                        // not: v5 reason code 0x9D "Server moved"
-                        // (0x9C "Use another server" for a transient
-                        // fence), and v3.1.1 CONNACK 0x03 "Server
-                        // unavailable", which is the only refusal that
-                        // version can express. Redirecting rather than
-                        // proxying also keeps EDGE-NOAFFINITY: the
-                        // client ends up talking to the node that owns
-                        // its session instead of being pinned to
-                        // whichever node it happened to reach first.
-                        if proto == PROTO_MQTT {
-                            let action =
-                                edge::classify(&s.view.view, s.view.owner_prg(session_shard), 0);
-                            if action != edge::EdgeAction::Local {
-                                // Version-agnostic: the codec spells it.
-                                // A fence or a stale view is transient
-                                // (come back), a reassignment is settled
-                                // (go elsewhere and stay).
-                                let reason = match action {
-                                    edge::EdgeAction::Fenced
-                                    | edge::EdgeAction::RefreshThenRetry => {
-                                        wire::MQTT_REASON_TRY_ELSEWHERE
-                                    }
-                                    _ => wire::MQTT_REASON_MOVED,
-                                };
-                                emit_codec_response(
-                                    s,
-                                    sys,
-                                    conn_id,
-                                    PROTO_MQTT,
-                                    PKT_CONNACK,
-                                    0,
-                                    &[0u8, reason],
-                                );
-                                s.connects_redirected = s.connects_redirected.wrapping_add(1);
-                                continue;
-                            }
-                        }
-
-                        let prior = sessions::find_by_stream(&s.sessions, tenant, stream_hash);
-                        // Was the matched slot a persisted session that we're
-                        // about to resurrect, vs an already-active reconnect
-                        // (e.g. same client_id re-CONNECT before DISCONNECT)?
-                        // Only the persisted path sets session_present=1 in
-                        // the optimistic CONNACK.
-                        //
-                        // NOTE: this predicate is too NARROW — a client that
-                        // reconnects before its DISCONNECT has applied is told
-                        // `session_present = 0` and throws away subscriptions
-                        // and inflight state the broker still holds; the same
-                        // client one second later is told 1. Broadening it to
-                        // `prior.is_some() && !clean_start` fixes that case and
-                        // BREAKS a worse one: the expiry sweep only purges
-                        // `persisted` slots, so a slot that lingers un-persisted
-                        // is never purged and would then report 1 for ever —
-                        // erring toward "your state is here" when it is not,
-                        // which makes a client skip resubscribing. The real fix
-                        // is in the session lifecycle, not this predicate.
-                        let resurrecting_persisted = match prior {
-                            Some(i) => sessions::is_persisted(&s.sessions, i) && !clean_start,
-                            None => false,
-                        };
-                        let session_idx = if let Some(i) = prior {
-                            if clean_start {
-                                // Operational reset so the post-CONNACK
-                                // packet burst doesn't pick up stale inflight.
-                                // Durable counterpart (MSG_SESSION_DROP on
-                                // out_topic) lands at QOP_CONNECT apply.
-                                sessions::reset_delivery_state(&mut s.sessions, i);
-                                sessions::clear_flow(&mut s.sessions, i);
-                            }
-                            sessions::touch(&mut s.sessions, i, now);
-                            sessions::rebind(
-                                &mut s.sessions,
-                                i,
-                                conn_id,
-                                proto,
-                                clean_start,
-                                keep_alive_s.saturating_mul(1000),
-                            );
-                            // Propose-side admission marker; apply flips
-                            // transient→active and bumps session_generation.
-                            sessions::mark_transient(&mut s.sessions, i);
-                            Some(i)
-                        } else if let Some(i) = sessions::allocate(&mut s.sessions) {
-                            // `active` flips at QOP_CONNECT apply; until
-                            // then the slot is transient.
-                            sessions::open_transient(
-                                &mut s.sessions,
-                                i,
-                                sessions::ConnectParams {
-                                    tenant,
-                                    stream_hash,
-                                    shard: session_shard,
-                                    protocol: proto,
-                                    clean_start,
-                                    keep_alive_ms: keep_alive_s.saturating_mul(1000),
-                                },
-                                conn_id,
-                                now,
-                            );
-                            // session_count is the durable count of active
-                            // sessions; apply-side increments it.
-                            Some(i)
-                        } else {
-                            None
-                        };
-
-                        // Enforce "one session per conn_id" BEFORE anything
-                        // on this connection is routed. `conn_id` is a
-                        // recycled transport slot, and a client that closed
-                        // abruptly leaves its session still claiming the id —
-                        // so without this the new client's SUBSCRIBE and
-                        // publishes resolve to the PREVIOUS client's session
-                        // (`find_by_conn` returns the first match by slot
-                        // index). Measured: a subscriber bound to slot 1 had
-                        // its SUBSCRIBE anchored to slot 0 and was then flow-
-                        // controlled by that session's ReceiveMaximum.
-                        if let Some(i) = session_idx {
-                            let evicted = sessions::unbind_other_conns(&mut s.sessions, i, conn_id);
-                            if evicted > 0 {
-                                s.conn_bindings_evicted =
-                                    s.conn_bindings_evicted.wrapping_add(evicted);
-                            }
-                        }
-
-                        // CONNACK body = [session_present:u8][reason_code:u8].
-                        // MQTT 3.1.1 §3.2.2.2 requires session_present=1
-                        // when the broker is resurrecting a stored session.
-                        // Optimistic — see docs/architecture/apply_path.md
-                        // §Optimistic CONNACK.
-                        if proto == PROTO_MQTT {
-                            let connack_body =
-                                [if resurrecting_persisted { 1u8 } else { 0u8 }, 0u8];
-                            emit_codec_response(
-                                s,
-                                sys,
-                                conn_id,
-                                PROTO_MQTT,
-                                PKT_CONNACK,
-                                0,
-                                &connack_body,
-                            );
-                            // A resumed session is owed what the log says it
-                            // was sent and never acknowledged — including
-                            // deliveries a crashed worker or a restarted node
-                            // no longer holds in memory.
-                            if resurrecting_persisted {
-                                if let Some(i) = session_idx {
-                                    redeliver_owed(s, sys, i);
-                                }
-                            }
-                        }
-
-                        // Locate the Will section in the codec envelope. After
-                        // the cid the layout continues with `[un_len:u16 BE]
-                        // [un_bytes][will_flag:u8][...]`. The Will fields are
-                        // present iff `will_flag == 1`, in which case they
-                        // continue with `[qos][retain][delay_s LE][topic_len BE]
-                        // [topic][payload_len BE][payload]` (see
-                        // modules/app/protocol/mqtt.rs PKT_CONNECT case).
-                        // Reject Will sizes that wouldn't fit in the Session
-                        // slot at propose time — apply-side must never see a
-                        // Will it can't store.
-                        let un_len_off = 12 + cid_len;
-                        let un_len = if body.len() >= un_len_off + 2 {
-                            u16::from_be_bytes([body[un_len_off], body[un_len_off + 1]]) as usize
-                        } else {
-                            0
-                        };
-                        let will_flag_off = un_len_off + 2 + un_len;
-                        let will_present = body.len() > will_flag_off && body[will_flag_off] != 0;
-                        let mut will_qos: u8 = 0;
-                        let mut will_retain: u8 = 0;
-                        let mut will_delay_s: u32 = 0;
-                        let mut will_topic_off: usize = 0;
-                        let mut will_topic_len: usize = 0;
-                        let mut will_payload_off: usize = 0;
-                        let mut will_payload_len: usize = 0;
-                        let mut will_accept = will_present;
-                        if will_present {
-                            let q_off = will_flag_off + 1;
-                            if body.len() < q_off + 1 + 1 + 4 + 2 {
-                                will_accept = false;
-                            } else {
-                                will_qos = body[q_off];
-                                will_retain = body[q_off + 1];
-                                will_delay_s = u32::from_le_bytes([
-                                    body[q_off + 2],
-                                    body[q_off + 3],
-                                    body[q_off + 4],
-                                    body[q_off + 5],
-                                ]);
-                                let wt_len_off = q_off + 6;
-                                will_topic_len =
-                                    u16::from_be_bytes([body[wt_len_off], body[wt_len_off + 1]])
-                                        as usize;
-                                will_topic_off = wt_len_off + 2;
-                                let wp_len_off = will_topic_off + will_topic_len;
-                                if body.len() < wp_len_off + 2 || will_topic_len > MAX_WILL_TOPIC {
-                                    will_accept = false;
-                                } else {
-                                    will_payload_len = u16::from_be_bytes([
-                                        body[wp_len_off],
-                                        body[wp_len_off + 1],
-                                    ])
-                                        as usize;
-                                    will_payload_off = wp_len_off + 2;
-                                    if body.len() < will_payload_off + will_payload_len
-                                        || will_payload_len > MAX_WILL_PAYLOAD
-                                    {
-                                        will_accept = false;
-                                    }
-                                }
-                            }
-                        }
-                        let encode_will = will_present && will_accept;
-
-                        // SessionExpiryInterval (MQTT 5 §3.1.2.11.2). The
-                        // codec stashes the parsed property value at
-                        // body[4..8] LE; MQTT 3.1.1 has no such property
-                        // so the field is 0. Normalise: MQTT 3.1.1 with
-                        // clean_session=0 means "persist indefinitely"
-                        // (§3.1.2.4), which we map to u32::MAX (sweep
-                        // skip). clean_start=1 → expiry is irrelevant
-                        // because apply_qop_disconnect drops the slot
-                        // outright on the clean path; pass through as-is.
-                        let session_expiry_s = if body.len() >= 8 {
-                            u32::from_le_bytes([body[4], body[5], body[6], body[7]])
-                        } else {
-                            0
-                        };
-                        let session_expiry_s = if proto == PROTO_MQTT
-                            && body.first().copied().unwrap_or(0) < 5
-                            && !clean_start
-                            && session_expiry_s == 0
-                        {
-                            u32::MAX
-                        } else {
-                            session_expiry_s
-                        };
-
-                        // ReceiveMaximum (MQTT 5 §3.1.2.11.3). Stashed
-                        // by `protocol::mqtt` at body[8..10] LE (default 0 for
-                        // MQTT 3.1.1 / absent property). 0 means "no
-                        // cap" in our slot semantics; >0 caps concurrent
-                        // unacked QoS 1+ deliveries to the subscriber.
-                        let receive_maximum_s = if body.len() >= 10 {
-                            u16::from_le_bytes([body[8], body[9]])
-                        } else {
-                            0
-                        };
-                        // Apply the cap to the slot NOW, not only at
-                        // QOP_CONNECT apply. The CONNACK is optimistic, so
-                        // the client may SUBSCRIBE and start receiving before
-                        // the CONNECT has committed — and until then the slot
-                        // still carried the previous occupant's cap (0 = no
-                        // cap on a fresh slot). Deliveries in that window
-                        // ignored the ReceiveMaximum the client had just
-                        // asked for, which is the flow control it uses to
-                        // protect itself. Apply sets it again; the write is
-                        // idempotent, and a CONNECT that never commits takes
-                        // its transient slot with it.
-                        if let Some(i) = session_idx {
-                            sessions::set_receive_maximum(&mut s.sessions, i, receive_maximum_s);
-                        }
-
-                        // Encode QOP_CONNECT canonical envelope and propose.
-                        // Body shape (from wire::QOP_CONNECT docstring):
-                        //   [clean_start:u8][keep_alive_s:u16 BE]
-                        //   [stream_hash:u64 LE][cid_len:u16 BE]
-                        //   [cid bytes][protocol:u8][will_flag:u8]
-                        //   [if will: qos][retain][delay_s LE][topic_len BE][topic][payload_len BE][payload]
-                        //   [session_expiry_s:u32 LE][receive_maximum:u16 LE]
-                        let session_slot = session_idx.unwrap_or(0) as u32;
-                        let will_extra = if encode_will {
-                            1 + 1 + 4 + 2 + will_topic_len + 2 + will_payload_len
-                        } else {
-                            0
-                        };
-                        let qbody_len = 1 + 2 + 8 + 2 + cid_len + 1 + 1 + will_extra + 4 + 2;
-                        let prop_total = wire::QPROP_UNTAGGED_HDR_LEN + qbody_len;
-                        if prop_total <= s.out_buf.len() {
-                            wire::encode_qprop_header(
-                                &mut s.out_buf[0..wire::QPROP_HEADER_LEN],
-                                wire::QOP_CONNECT,
-                                tenant,
-                                session_slot,
-                            );
-                            let off = wire::QPROP_UNTAGGED_HDR_LEN;
-                            s.out_buf[off] = clean_start as u8;
-                            s.out_buf[off + 1..off + 3]
-                                .copy_from_slice(&(keep_alive_s as u16).to_be_bytes());
-                            s.out_buf[off + 3..off + 11]
-                                .copy_from_slice(&stream_hash.to_le_bytes());
-                            s.out_buf[off + 11..off + 13]
-                                .copy_from_slice(&(cid_len as u16).to_be_bytes());
-                            if cid_present {
-                                core::ptr::copy_nonoverlapping(
-                                    body.as_ptr().add(12),
-                                    s.out_buf.as_mut_ptr().add(off + 13),
-                                    cid_len,
-                                );
-                            }
-                            s.out_buf[off + 13 + cid_len] = proto;
-                            let mut wpos = off + 14 + cid_len;
-                            s.out_buf[wpos] = if encode_will { 1 } else { 0 };
-                            wpos += 1;
-                            if encode_will {
-                                s.out_buf[wpos] = will_qos;
-                                s.out_buf[wpos + 1] = will_retain;
-                                s.out_buf[wpos + 2..wpos + 6]
-                                    .copy_from_slice(&will_delay_s.to_le_bytes());
-                                s.out_buf[wpos + 6..wpos + 8]
-                                    .copy_from_slice(&(will_topic_len as u16).to_be_bytes());
-                                core::ptr::copy_nonoverlapping(
-                                    body.as_ptr().add(will_topic_off),
-                                    s.out_buf.as_mut_ptr().add(wpos + 8),
-                                    will_topic_len,
-                                );
-                                let wp_len_pos = wpos + 8 + will_topic_len;
-                                s.out_buf[wp_len_pos..wp_len_pos + 2]
-                                    .copy_from_slice(&(will_payload_len as u16).to_be_bytes());
-                                core::ptr::copy_nonoverlapping(
-                                    body.as_ptr().add(will_payload_off),
-                                    s.out_buf.as_mut_ptr().add(wp_len_pos + 2),
-                                    will_payload_len,
-                                );
-                                wpos = wp_len_pos + 2 + will_payload_len;
-                            }
-                            s.out_buf[wpos..wpos + 4]
-                                .copy_from_slice(&session_expiry_s.to_le_bytes());
-                            s.out_buf[wpos + 4..wpos + 6]
-                                .copy_from_slice(&receive_maximum_s.to_le_bytes());
-                            // Session state is owned by the session
-                            // shard — the one the placement gate above
-                            // admitted this CONNECT on.
-                            let shard = session_shard;
-                            if try_emit_keyed(
-                                sys,
-                                s.out_proposals,
-                                &s.view,
-                                shard,
-                                &s.out_buf[..prop_total],
-                            ) {
-                                s.proposals_emitted = s.proposals_emitted.wrapping_add(1);
-                                s.hb_prop = s.hb_prop.wrapping_add(1);
-                            }
-                        }
-
-                        // Audit (operational, propose-side).
-                        let mut ev = [0u8; 2];
-                        ev[0] = AUDIT_CONNECT;
-                        ev[1] = proto;
-                        try_emit(sys, s.out_audit, wire::MSG_AUDIT_EVENT, &ev);
-
-                        let _ = session_idx;
-                        let _ = flags;
-                        let _ = pkt_type;
+                        session_ops::connect(s, sys, conn_id, proto, body_len, now);
                     }
 
                     wire::MSG_SESSION_DISCONNECT => {
-                        // Propose QOP_DISCONNECT; apply-side does the durable
-                        // state mutation (clear active, persist or drop, fan
-                        // out MSG_SESSION_DROP on clean).
-                        s.disconnects = s.disconnects.wrapping_add(1);
-                        if let Some(i) = sessions::find_by_conn(&s.sessions, conn_id) {
-                            let tenant = sessions::tenant(&s.sessions, i);
-                            let stream_hash = sessions::stream_hash(&s.sessions, i);
-                            let session_slot = i as u32;
-                            // Clear conn_id locally so subsequent packets on
-                            // this conn don't re-route to a slot whose
-                            // disconnect is in flight.
-                            sessions::unbind_conn(&mut s.sessions, i);
-
-                            // QOP_DISCONNECT body: [reason:u8][stream_hash:u64 LE]
-                            let qbody_len = 1 + 8;
-                            let prop_total = wire::QPROP_UNTAGGED_HDR_LEN + qbody_len;
-                            if prop_total <= s.out_buf.len() {
-                                wire::encode_qprop_header(
-                                    &mut s.out_buf[0..wire::QPROP_HEADER_LEN],
-                                    wire::QOP_DISCONNECT,
-                                    tenant,
-                                    session_slot,
-                                );
-                                let off = wire::QPROP_UNTAGGED_HDR_LEN;
-                                s.out_buf[off] = wire::QDISC_REASON_CLEAN;
-                                s.out_buf[off + 1..off + 9]
-                                    .copy_from_slice(&stream_hash.to_le_bytes());
-                                let shard = sessions::shard(&s.sessions, i);
-                                if try_emit_keyed(
-                                    sys,
-                                    s.out_proposals,
-                                    &s.view,
-                                    shard,
-                                    &s.out_buf[..prop_total],
-                                ) {
-                                    s.proposals_emitted = s.proposals_emitted.wrapping_add(1);
-                                    s.hb_prop = s.hb_prop.wrapping_add(1);
-                                }
-                            }
-                        }
-                        let mut ev = [0u8; 2];
-                        ev[0] = AUDIT_DISCONNECT;
-                        ev[1] = proto;
-                        try_emit(sys, s.out_audit, wire::MSG_AUDIT_EVENT, &ev);
+                        session_ops::disconnect(s, sys, conn_id, body_len, now);
                     }
 
                     wire::MSG_SESSION_PROPOSAL if proto == PROTO_MQTT => {
@@ -8606,7 +7769,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                                 // PUBREC again and must not start a
                                 // second flow — a second proposal would
                                 // be a second inflight entry and a second
-                                // PUBCOMP. Before the first is durable
+                                // PUBCOMP. Before the first has committed
                                 // there is nothing to answer yet; the
                                 // original's PUBREC will cover both.
                                 if qos == 2 {
@@ -8617,10 +7780,10 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                                             packet_id,
                                             INFLIGHT_PUB,
                                         ) {
-                                            let durable =
+                                            let committed =
                                                 sessions::inflight_view(&s.sessions, si, ii)
-                                                    .is_some_and(|v| v.wal_index != 0);
-                                            if durable {
+                                                    .is_some_and(|v| v.rec_sent);
+                                            if committed {
                                                 emit_codec_response(
                                                     s,
                                                     sys,
@@ -8667,21 +7830,21 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                                         dev_log(sys, 2, line.as_ptr(), pos);
                                         continue;
                                     };
-                                    if sessions::inflight_add(
+                                    if sessions::inflight_admit(
                                         &mut s.sessions,
                                         si,
                                         packet_id,
                                         qos,
                                         INFLIGHT_PUB,
+                                        INFLIGHT_PUB,
                                     )
                                     .is_none()
                                     {
-                                        // The client has more unacked
-                                        // publishes than this broker
-                                        // tracks per session
-                                        // (`MAX_INFLIGHT_PER_SESSION`).
-                                        // 3.1.1 has no way to say so;
-                                        // the drop is at least visible.
+                                        // Every slot is still owed an
+                                        // answer. `codec_waits` holds the
+                                        // publish back until one is not,
+                                        // so this says the gate and the
+                                        // table disagree.
                                         s.publishes_throttled =
                                             s.publishes_throttled.wrapping_add(1);
                                         if s.publishes_throttled & 0x1F == 1 {
@@ -8796,7 +7959,13 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                                     wire::QPROP_UNTAGGED_HDR_LEN
                                 };
                                 let off = hdr_end;
-                                s.out_buf[off] = qos;
+                                let dup = flags & 0x08 != 0;
+                                let first = if qos > 0 && !dup {
+                                    wire::PUBLISH_FIRST_SEND
+                                } else {
+                                    0
+                                };
+                                s.out_buf[off] = qos | first;
                                 s.out_buf[off + 1..off + 3]
                                     .copy_from_slice(&packet_id.to_be_bytes());
                                 s.out_buf[off + 3..off + 11]
@@ -8879,7 +8048,6 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                                     s.prop_hold_len = prop_total as u16;
                                     s.prop_hold_chan = chan;
                                     s.prop_hold_shard = shard;
-                                    break;
                                 } else {
                                     // Wider than the hold can carry: the
                                     // proposal-size bound above makes this
@@ -8909,161 +8077,8 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                                 }
                             }
 
-                            PKT_SUBSCRIBE => {
-                                // Propose QOP_SUBSCRIBE; apply-side emits
-                                // MSG_TOPIC_SUBSCRIBE to topic_engine and
-                                // triggers retained delivery. SUBACK is sent
-                                // optimistically — MQTT 3.1.1 §3.9.3 grants
-                                // a per-topic-filter reason code immediately;
-                                // the actual subscription becomes effective
-                                // when topic_engine consumes the apply-side
-                                // emission, which is bounded by Raft commit
-                                // latency (typically sub-ms in single-node).
-                                dev_log(sys, 3, b"[sess] sub".as_ptr(), 10);
-                                if body.len() < 5 {
-                                    continue;
-                                }
-                                let packet_id = u16::from_be_bytes([body[0], body[1]]);
-                                let req_qos = body[2];
-                                let topic_len = u16::from_be_bytes([body[3], body[4]]) as usize;
-                                if body.len() < 5 + topic_len {
-                                    continue;
-                                }
-
-                                let session_idx = sessions::find_by_conn(&s.sessions, conn_id);
-                                let tenant = session_idx
-                                    .map(|i| sessions::tenant(&s.sessions, i))
-                                    .unwrap_or(0);
-                                let session_slot = session_idx.unwrap_or(0) as u32;
-                                let stream_hash = session_idx
-                                    .map(|i| sessions::stream_hash(&s.sessions, i))
-                                    .unwrap_or(0);
-
-                                // QOP_SUBSCRIBE body:
-                                //   [req_qos:u8][stream_hash:u64 LE]
-                                //   [topic_len:u16 BE][topic]
-                                let qbody_len = 1 + 8 + 2 + topic_len;
-                                let prop_total = wire::QPROP_UNTAGGED_HDR_LEN + qbody_len;
-                                if prop_total <= s.out_buf.len() {
-                                    wire::encode_qprop_header(
-                                        &mut s.out_buf[0..wire::QPROP_HEADER_LEN],
-                                        wire::QOP_SUBSCRIBE,
-                                        tenant,
-                                        session_slot,
-                                    );
-                                    let off = wire::QPROP_UNTAGGED_HDR_LEN;
-                                    s.out_buf[off] = req_qos;
-                                    s.out_buf[off + 1..off + 9]
-                                        .copy_from_slice(&stream_hash.to_le_bytes());
-                                    s.out_buf[off + 9..off + 11]
-                                        .copy_from_slice(&(topic_len as u16).to_be_bytes());
-                                    core::ptr::copy_nonoverlapping(
-                                        body.as_ptr().add(5),
-                                        s.out_buf.as_mut_ptr().add(off + 11),
-                                        topic_len,
-                                    );
-                                    // Applied by `find_by_stream` against
-                                    // session state, so it rides the session
-                                    // shard. The topic-side fan-out travels
-                                    // separately as MSG_TOPIC_SUBSCRIBE.
-                                    let shard = session_idx
-                                        .map(|i| sessions::shard(&s.sessions, i))
-                                        .unwrap_or_else(|| {
-                                            wire::shard_mqtt_stream(tenant, stream_hash)
-                                        });
-                                    if try_emit_keyed(
-                                        sys,
-                                        s.out_proposals,
-                                        &s.view,
-                                        shard,
-                                        &s.out_buf[..prop_total],
-                                    ) {
-                                        s.proposals_emitted = s.proposals_emitted.wrapping_add(1);
-                                        s.hb_prop = s.hb_prop.wrapping_add(1);
-                                    }
-                                }
-
-                                // SUBACK optimistic: [packet_id BE][req_qos]
-                                let mut suback = [0u8; 3];
-                                suback[0..2].copy_from_slice(&packet_id.to_be_bytes());
-                                suback[2] = req_qos;
-                                emit_codec_response(
-                                    s, sys, conn_id, PROTO_MQTT, PKT_SUBACK, 0, &suback,
-                                );
-                            }
-
-                            PKT_UNSUBSCRIBE => {
-                                if body.len() < 5 {
-                                    continue;
-                                }
-                                let packet_id = u16::from_be_bytes([body[0], body[1]]);
-                                let topic_len = u16::from_be_bytes([body[3], body[4]]) as usize;
-                                if body.len() < 5 + topic_len {
-                                    continue;
-                                }
-
-                                let session_idx = sessions::find_by_conn(&s.sessions, conn_id);
-                                let tenant = session_idx
-                                    .map(|i| sessions::tenant(&s.sessions, i))
-                                    .unwrap_or(0);
-                                let session_slot = session_idx.unwrap_or(0) as u32;
-                                let stream_hash = session_idx
-                                    .map(|i| sessions::stream_hash(&s.sessions, i))
-                                    .unwrap_or(0);
-
-                                // QOP_UNSUBSCRIBE body:
-                                //   [stream_hash:u64 LE][topic_len:u16 BE][topic]
-                                let qbody_len = 8 + 2 + topic_len;
-                                let prop_total = wire::QPROP_UNTAGGED_HDR_LEN + qbody_len;
-                                if prop_total <= s.out_buf.len() {
-                                    wire::encode_qprop_header(
-                                        &mut s.out_buf[0..wire::QPROP_HEADER_LEN],
-                                        wire::QOP_UNSUBSCRIBE,
-                                        tenant,
-                                        session_slot,
-                                    );
-                                    let off = wire::QPROP_UNTAGGED_HDR_LEN;
-                                    s.out_buf[off..off + 8]
-                                        .copy_from_slice(&stream_hash.to_le_bytes());
-                                    s.out_buf[off + 8..off + 10]
-                                        .copy_from_slice(&(topic_len as u16).to_be_bytes());
-                                    core::ptr::copy_nonoverlapping(
-                                        body.as_ptr().add(5),
-                                        s.out_buf.as_mut_ptr().add(off + 10),
-                                        topic_len,
-                                    );
-                                    // Applied by `find_by_stream` against
-                                    // session state, so it rides the session
-                                    // shard. The topic-side fan-out travels
-                                    // separately as MSG_TOPIC_SUBSCRIBE.
-                                    let shard = session_idx
-                                        .map(|i| sessions::shard(&s.sessions, i))
-                                        .unwrap_or_else(|| {
-                                            wire::shard_mqtt_stream(tenant, stream_hash)
-                                        });
-                                    if try_emit_keyed(
-                                        sys,
-                                        s.out_proposals,
-                                        &s.view,
-                                        shard,
-                                        &s.out_buf[..prop_total],
-                                    ) {
-                                        s.proposals_emitted = s.proposals_emitted.wrapping_add(1);
-                                        s.hb_prop = s.hb_prop.wrapping_add(1);
-                                    }
-                                }
-
-                                let mut unsuback = [0u8; 2];
-                                unsuback.copy_from_slice(&packet_id.to_be_bytes());
-                                emit_codec_response(
-                                    s,
-                                    sys,
-                                    conn_id,
-                                    PROTO_MQTT,
-                                    PKT_UNSUBACK,
-                                    0,
-                                    &unsuback,
-                                );
+                            PKT_SUBSCRIBE | PKT_UNSUBSCRIBE => {
+                                session_ops::filters(s, sys, conn_id, pkt_type, body_len, now);
                             }
 
                             PKT_PUBREC => {
@@ -9146,11 +8161,12 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                                     INFLIGHT_PUB,
                                 ) {
                                     Some(ii) => Some(ii),
-                                    None => sessions::inflight_add(
+                                    None => sessions::inflight_admit(
                                         &mut s.sessions,
                                         si,
                                         packet_id,
                                         QOS_2,
+                                        INFLIGHT_PUB,
                                         INFLIGHT_PUB,
                                     ),
                                 };
@@ -9474,8 +8490,15 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // peel (a body proposed unframed, such as an unknown protocol's)
         // advance `applied` without dispatching. See
         // docs/architecture/apply_path.md.
+        //
+        // Snapshots go first: an image that ends a gap lets the entry
+        // behind it apply in this same step.
+        worked += snap::step(s, sys, now);
         if s.in_committed >= 0 {
             for _ in 0..16 {
+                if snap::apply_held(s, now) {
+                    break;
+                }
                 // Reserve the outputs before consuming the entry. A
                 // committed entry is delivered once and never re-sent, so
                 // an apply whose side effects cannot be written would
@@ -9488,101 +8511,55 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     s.apply_output_stalls = s.apply_output_stalls.wrapping_add(1);
                     break;
                 }
-                let poll = (sys.channel_poll)(s.in_committed, 0x01);
-                if poll <= 0 || (poll as u32 & 0x01) == 0 {
-                    break;
-                }
-                let (mt, plen) = {
-                    worked += 1;
-                    wire::channel_read_msg(sys, s.in_committed, &mut s.in_buf)
+                // Peeked, and taken only once applied: an entry that is not
+                // the partition's next stays where it is until a snapshot
+                // has said what came before it (`snap`).
+                let (mt, plen) = match wire_channels::peek_msg(sys, s.in_committed, &mut s.in_buf) {
+                    wire_channels::Read::Frame(mt, n) => (mt, n),
+                    wire_channels::Read::Empty => break,
+                    // Dropped whole by the reader; the next one is a gap.
+                    wire_channels::Read::Oversize(_) => continue,
                 };
-                if mt == wire::MSG_COMMITTED_ENTRY && (plen as usize) >= wire::COMMITTED_ENTRY_HDR {
+                let entry = if mt == wire::MSG_COMMITTED_ENTRY {
+                    match snap::judge(s, sys, usize::from(plen)) {
+                        snap::Judged::Apply(e) => Some(e),
+                        snap::Judged::Take => None,
+                        snap::Judged::Leave => break,
+                    }
+                } else {
+                    None
+                };
+                worked += 1;
+                if let Some((entry_partition, entry_term, entry_index)) = entry {
                     s.committed_entries_observed = s.committed_entries_observed.wrapping_add(1);
                     s.hb_commit = s.hb_commit.wrapping_add(1);
-                    let entry_end = plen as usize;
+                    let entry_end = usize::from(plen);
                     // MSG_COMMITTED_ENTRY body:
                     //   [partition_id:u16][term:u64][index:u64][entry_body].
                     // Strip the prefix and peel the Quantum canonical
                     // envelope (the apply path forwards the proposer's
                     // body verbatim — clustor's tagged-proposal handler
                     // strips any leading correlation_id upstream).
-                    let entry_partition = u16::from_le_bytes([s.in_buf[0], s.in_buf[1]]);
-                    let entry_term = u64::from_le_bytes([
-                        s.in_buf[2],
-                        s.in_buf[3],
-                        s.in_buf[4],
-                        s.in_buf[5],
-                        s.in_buf[6],
-                        s.in_buf[7],
-                        s.in_buf[8],
-                        s.in_buf[9],
-                    ]);
-                    let entry_index = u64::from_le_bytes([
-                        s.in_buf[10],
-                        s.in_buf[11],
-                        s.in_buf[12],
-                        s.in_buf[13],
-                        s.in_buf[14],
-                        s.in_buf[15],
-                        s.in_buf[16],
-                        s.in_buf[17],
-                    ]);
-                    let cur = apply_slot(entry_partition);
-
-                    // Index sequencing (docs/architecture/apply_path.md §Apply-pipeline reset):
-                    //   • entry_index <= apply_index  →  duplicate/replay; skip.
-                    //   • entry_index == apply_index + 1  →  contiguous; apply.
-                    //   • entry_index >  apply_index + 1  →  forward jump (snapshot
-                    //     install / leader log truncation). Wipe apply-derived
-                    //     state, fan the reset out to downstream modules,
-                    //     fast-forward apply_index, then apply the new entry.
                     //
-                    // The first entry seen after boot has apply_index==0, so the
-                    // gap branch fires unless the entry happens to be at
-                    // index 1. That's intentional and harmless: state is
-                    // already empty on a fresh boot, so the reset is a no-op
-                    // beyond resyncing apply_index.
-                    if entry_index <= s.apply_index[cur] {
-                        continue;
-                    }
-                    if entry_index > s.apply_index[cur] + 1 && s.apply_index[cur] > 0 {
-                        // A jump in one partition's committed stream reads
-                        // as a snapshot install and resets EVERY apply-side
-                        // arena on this node, sessions included. Said at
-                        // warning level with the partition and both
-                        // indices: a jump the substrate did not intend
-                        // (a mis-framed entry, a dropped one) is otherwise
-                        // indistinguishable from a quiet restart.
-                        let mut line = [0u8; 72];
-                        let mut pos = 0usize;
-                        for &b in b"[sess] apply gap p=" {
-                            line[pos] = b;
-                            pos += 1;
-                        }
-                        pos += fmt_u32_raw(line.as_mut_ptr().add(pos), u32::from(entry_partition));
-                        for &b in b" from=" {
-                            line[pos] = b;
-                            pos += 1;
-                        }
-                        pos += fmt_u32_raw(
-                            line.as_mut_ptr().add(pos),
-                            s.apply_index[cur].min(u32::MAX as u64) as u32,
-                        );
-                        for &b in b" to=" {
-                            line[pos] = b;
-                            pos += 1;
-                        }
-                        pos += fmt_u32_raw(
-                            line.as_mut_ptr().add(pos),
-                            entry_index.min(u32::MAX as u64) as u32,
-                        );
-                        dev_log(sys, 2, line.as_ptr(), pos);
-                        apply_reset(s, sys, entry_partition, entry_index);
-                    }
+                    // The entry being applied RIGHT NOW: `apply_index` is
+                    // the last COMPLETED one, so a handler that needs to
+                    // record where its record lives in the raft log cannot
+                    // read it from there.
+                    s.applying_index = entry_index;
+                    s.applying_partition = entry_partition;
                     if entry_end > wire::COMMITTED_ENTRY_HDR {
                         let peeled =
                             wire::peel_qprop(&s.in_buf[wire::COMMITTED_ENTRY_HDR..entry_end]);
                         if peeled.is_none() {
+                            // For a module that keeps no snapshot: the
+                            // image of this partition holds the latest.
+                            snap::note_control(
+                                s,
+                                entry_partition,
+                                entry_term,
+                                entry_index,
+                                entry_end,
+                            );
                             // An operator swap record (`QASW`): forwarded
                             // to the anchor, sequenced by its log position.
                             // It still reaches the control plane below.
@@ -9660,23 +8637,18 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         };
                         if let Some(p) = mine {
                             let body_start = wire::COMMITTED_ENTRY_HDR + p.op_body_offset;
-                            // The index of the entry being applied RIGHT
-                            // NOW. `apply_index` is the last COMPLETED
-                            // one and is only advanced below, so a
-                            // handler that needs to record where its
-                            // record lives in the raft log cannot read
-                            // it from there.
-                            s.applying_index = entry_index;
-                            s.applying_partition = entry_partition;
-                            apply_committed_op(s, sys, &p, body_start, entry_end, now);
+                            if !apply_committed_op(s, sys, &p, body_start, entry_end, now) {
+                                // The rest of it, next step.
+                                s.apply_output_stalls = s.apply_output_stalls.wrapping_add(1);
+                                break;
+                            }
                         }
                     }
-                    s.apply_index[cur] = entry_index;
+                    snap::applied(s, entry_partition, entry_term, entry_index);
                     note_applied_entry(s, entry_partition, entry_index, entry_term);
                     replay_release_floors(s);
-                } else if plen > 0 {
-                    s.applied = s.applied.wrapping_add(1);
                 }
+                wire_channels::discard_msg(sys, s.in_committed, plen);
             }
         }
 
@@ -9722,6 +8694,16 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 let (cid, partition_id, wal_index, wal_term) =
                     wire::decode_proposal_assigned(&s.in_buf[..wire::PROPOSAL_ASSIGNED_LEN]);
                 s.hb_assigned = s.hb_assigned.wrapping_add(1);
+                match correlate::op_of(&s.correlate, cid) {
+                    // Held until the entry applies, which answers it.
+                    Some(op) if session_ops::answered_at_apply(op) => continue,
+                    // In the log: its commit settles it (`session_ops`).
+                    Some(OP_DISCONNECT) => {
+                        let _ = correlate::take(&mut s.correlate, cid);
+                        continue;
+                    }
+                    _ => {}
+                }
                 let issued = correlate::issued_ms(&s.correlate, cid);
                 if let Some((session_slot, packet_id, _op)) = correlate::take(&mut s.correlate, cid)
                 {
@@ -9962,26 +8944,25 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
                 match mt {
                     wire::MSG_ACK_EMIT => {
-                        // Accept both active and transient slots. A QoS 1+
-                        // PUBLISH proposed immediately after CONNECT can have
-                        // its durability proof land before the QOP_CONNECT
-                        // apply has flipped the slot to active=1; the leader's
-                        // PUBACK still needs to fire optimistically (the
-                        // CONNACK already went out) so the publisher's
-                        // protocol state machine advances.
+                        // A flow of the session's last connection settles
+                        // while its client is connecting again (transient).
                         if !sessions::is_active(&s.sessions, session_slot)
                             && !sessions::is_transient(&s.sessions, session_slot)
                         {
                             continue;
                         }
-                        let conn_id = sessions::conn_id(&s.sessions, session_slot);
+                        // `None` when the publisher's connection has ended:
+                        // the flow is still settled, and nobody is told.
+                        let conn = sessions::conn_id(&s.sessions, session_slot);
                         // Completions reach every worker on the node. One
                         // for a session this worker has imported but not
                         // resumed belongs to the exporter's copy of the
                         // flow: touching the imported ledger here would
                         // release an inflight whose completion the
                         // client never saw (it is re-registered on RESUME).
-                        if worker::phase(&s.worker, conn_id) == worker::Phase::Imported {
+                        if conn
+                            .is_some_and(|c| worker::phase(&s.worker, c) == worker::Phase::Imported)
+                        {
                             continue;
                         }
                         let Some(ii) = sessions::inflight_find(
@@ -10017,7 +8998,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                             let pubrel = qos == 2 && phase == QOS2_PUBREL;
                             // An exported session's flow is the importer's,
                             // which re-registers it and hears its own verdict.
-                            if worker::is_frozen(&s.worker, conn_id) {
+                            if conn.is_some_and(|c| worker::is_frozen(&s.worker, c)) {
                                 continue;
                             }
                             fail_publisher_flow(s, sys, session_slot, ii, pubrel, status);
@@ -10061,36 +9042,30 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         // An exported session's copy of the flow: the
                         // stash above was this worker's to finalise, the
                         // client-facing ledger is now the importer's.
-                        if worker::is_frozen(&s.worker, conn_id) {
+                        if conn.is_some_and(|c| worker::is_frozen(&s.worker, c)) {
                             continue;
                         }
                         let body = packet_id.to_be_bytes();
-                        if qos == 1 {
+                        let answer = if qos == 1 {
                             sessions::inflight_release(&mut s.sessions, session_slot, ii);
-                            emit_codec_response(s, sys, conn_id, PROTO_MQTT, PKT_PUBACK, 0, &body);
-                        } else if qos == 2 {
-                            if phase == QOS2_PUBLISH {
-                                // PUBLISH commit landed; emit PUBREC and
-                                // keep inflight alive to await PUBREL.
-                                emit_codec_response(
-                                    s, sys, conn_id, PROTO_MQTT, PKT_PUBREC, 0, &body,
-                                );
-                            } else if phase == QOS2_PUBREL {
-                                // PUBREL commit landed; emit PUBCOMP and
-                                // release the publisher inflight.
-                                sessions::inflight_release(&mut s.sessions, session_slot, ii);
-                                emit_codec_response(
-                                    s,
-                                    sys,
-                                    conn_id,
-                                    PROTO_MQTT,
-                                    PKT_PUBCOMP,
-                                    0,
-                                    &body,
-                                );
-                                s.qos2_comp = s.qos2_comp.wrapping_add(1);
-                            }
-                        }
+                            Some(PKT_PUBACK)
+                        } else if qos == 2 && phase == QOS2_PUBLISH {
+                            // The slot stays, to await the PUBREL. From here
+                            // the flow waits on the client, not on a commit,
+                            // and is counted so (`gate::on_commit`).
+                            sessions::inflight_mark_rec_sent(&mut s.sessions, session_slot, ii);
+                            Some(PKT_PUBREC)
+                        } else if qos == 2 && phase == QOS2_PUBREL {
+                            sessions::inflight_release(&mut s.sessions, session_slot, ii);
+                            s.qos2_comp = s.qos2_comp.wrapping_add(1);
+                            Some(PKT_PUBCOMP)
+                        } else {
+                            None
+                        };
+                        let (Some(answer), Some(conn_id)) = (answer, conn) else {
+                            continue;
+                        };
+                        emit_codec_response(s, sys, conn_id, PROTO_MQTT, answer, 0, &body);
                         s.acks_emitted = s.acks_emitted.wrapping_add(1);
                     }
                     wire::MSG_ACK_REDELIVER => {
@@ -10183,8 +9158,9 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                             continue;
                         }
                         s.out_buf[0..8].copy_from_slice(&correlation_id.to_le_bytes());
-                        wire::encode_qprop_header(
+                        wire::encode_qprop_header_v(
                             &mut s.out_buf[8..8 + wire::QPROP_HEADER_LEN],
+                            wire::QPROP_VERSION_V2,
                             wire::QOP_PUBLISH,
                             tenant,
                             session_slot as u32,
@@ -10194,6 +9170,8 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         let stash_ptr = stash_env.as_ptr();
                         let out_ptr = s.out_buf.as_mut_ptr();
                         core::ptr::copy_nonoverlapping(stash_ptr, out_ptr.add(off), env_len);
+                        // It has committed once already: the same message.
+                        s.out_buf[off] &= !wire::PUBLISH_FIRST_SEND;
                         // Re-derive the topic shard from the stashed op body
                         // so the repropose lands on the SAME partition as
                         // the original publish. The stash holds the
@@ -10253,7 +9231,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // ── Phase 5a: topic deliveries → encode PUBLISH to subscriber
         //
         // topic_engine emits MSG_TOPIC_DELIVER with payload:
-        //   [session_slot:u32][sub_qos:u8][_pad:u8;3][tenant:u32]
+        //   [session_slot:u32][sub_qos:u8][from:u8][_pad:u8;2][tenant:u32]
         //   [topic_len:u16][topic][payload]
         //
         // Drain order: first retry the backpressured envelopes parked in
@@ -10316,7 +9294,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 // A park slot for one that waits on something shared, and
                 // room to queue one that waits on its client with what its
                 // session has parked.
-                if park_room(s) == 0 || !messaging_room(s, SPILL_ROOM) {
+                if park_room(s) == 0 || !messaging_room(s, SPILL_ROOM) || !snap::takes_record(s) {
                     break;
                 }
                 let poll = (sys.channel_poll)(s.in_deliver, 0x01);
@@ -10328,6 +9306,10 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     wire::channel_read_msg(sys, s.in_deliver, &mut s.in_buf)
                 };
                 dev_log(sys, 3, b"[sess] deliver rx".as_ptr(), 17);
+                if matches!(mt, wire::MSG_SNAP_RECORD | wire::MSG_SNAP_END) {
+                    snap::on_export(s, sys, mt, usize::from(plen), false);
+                    continue;
+                }
                 if mt != wire::MSG_TOPIC_DELIVER || plen < 14 {
                     continue;
                 }
@@ -10355,6 +9337,9 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // OK, the stashed envelope is emitted to topic_engine.
         if s.in_messaging >= 0 {
             for _ in 0..16 {
+                if !snap::takes_record(s) {
+                    break;
+                }
                 let poll = (sys.channel_poll)(s.in_messaging, 0x01);
                 if poll <= 0 || (poll as u32 & 0x01) == 0 {
                     break;
@@ -10365,6 +9350,9 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 };
                 let plen = plen as usize;
                 match mt {
+                    wire::MSG_SNAP_RECORD | wire::MSG_SNAP_END => {
+                        snap::on_export(s, sys, mt, plen, true);
+                    }
                     wire::MSG_DEDUP_RESULT if plen >= 21 => {
                         let mut key = [0u8; 20];
                         key.copy_from_slice(&s.in_buf[..20]);
@@ -10399,10 +9387,10 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         //   [tenant:u32 LE][topic_hash:u64 LE]
                         //   [session_slot:u32 LE][sub_qos:u8]
                         //   [topic_len:u16 LE][topic_bytes]
-                        //   [payload_len:u32 LE][payload_bytes]
+                        //   [payload_len:u32 LE][payload_bytes][from:u8]
                         // Build the MSG_TOPIC_DELIVER envelope this
                         // session's try_deliver expects:
-                        //   [session_slot:u32][sub_qos:u8][_pad:u8;3]
+                        //   [session_slot:u32][sub_qos:u8][from:u8][_pad:u8;2]
                         //   [tenant:u32][topic_len:u16 LE][topic][payload]
                         let tenant = u32::from_le_bytes([
                             s.in_buf[0],
@@ -10446,8 +9434,12 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         }
                         let mut buf = [0u8; MAX_PENDING_DLV];
                         buf[0..4].copy_from_slice(&session_slot.to_le_bytes());
-                        buf[4] = sub_qos;
-                        buf[5..8].fill(0);
+                        buf[4] = sub_qos | DLV_RETAINED;
+                        buf[5] = s.in_buf[..plen]
+                            .get(payload_off + payload_len)
+                            .copied()
+                            .unwrap_or(0);
+                        buf[6..8].fill(0);
                         buf[8..12].copy_from_slice(&tenant.to_le_bytes());
                         buf[12..14].copy_from_slice(&(topic_len as u16).to_le_bytes());
                         // Copy topic + zero user_props_count + payload
@@ -10823,7 +9815,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // is bounded by the same window an unreplicated coordinator
         // failover already has.
         #[cfg(feature = "kafka")]
-        if now.wrapping_sub(s.last_metrics_ms) >= 1000 {
+        if now.wrapping_sub(s.last_tick_ms) >= 1000 {
             reconcile_group_generations(s, sys);
             publish_retention_floor(s, sys);
 
@@ -10867,7 +9859,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if now.wrapping_sub(s.last_hb_ms) >= 1000 {
             s.last_hb_ms = now;
             // Every label below with ten digits after it.
-            let mut line = [0u8; 1024];
+            let mut line = [0u8; 1280];
             let mut pos = 0usize;
             for (label, v) in [
                 (&b"[sess] hb codec="[..], s.hb_codec),
@@ -10892,11 +9884,12 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 (&b" ostall="[..], s.apply_output_stalls),
                 (&b" conn="[..], s.connects),
                 (&b" redir="[..], s.connects_redirected),
+                (&b" crej="[..], s.connects_refused),
                 (&b" disc="[..], s.disconnects),
                 (&b" evict="[..], s.conn_bindings_evicted),
                 (&b" foreign="[..], s.sessions_released_foreign),
                 (&b" noprior="[..], s.apply_connect_no_prior),
-                (&b" resets="[..], s.apply_resets),
+                (&b" installs="[..], s.snap.installs),
                 (&b" cp="[..], s.cp_forwarded),
                 (&b" cpref="[..], s.cp_refused),
                 (&b" pheld="[..], s.proposals_held),
@@ -11001,7 +9994,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             s.hb_commit = 0;
         }
 
-        if now.wrapping_sub(s.last_metrics_ms) >= 1000 {
+        if now.wrapping_sub(s.last_tick_ms) >= 1000 {
             // Publish inflights that never resolved (lost proposal,
             // leadership churn, codec_out saturation at ack time): answer
             // and reclaim the slot. A Kafka request answers
@@ -11059,13 +10052,17 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             // still in flight and leave the publish unacknowledged.
             s.correlations_overdue =
                 correlate::count_overdue(&s.correlate, now, CORRELATION_TIMEOUT_MS);
+            session_ops::sweep(s, sys, now);
             for i in 0..MAX_SESSIONS {
-                if !sessions::is_active(&s.sessions, i) {
+                // Only a client let in has a keep-alive to miss.
+                let Some(conn) = sessions::conn_id(&s.sessions, i)
+                    .filter(|_| sessions::is_active(&s.sessions, i))
+                else {
                     continue;
-                }
+                };
                 // A session mid-handoff is exempt: the silence is the
                 // anchor's hold, not the client's.
-                if worker::is_held(&s.worker, sessions::conn_id(&s.sessions, i)) {
+                if worker::is_held(&s.worker, conn) {
                     continue;
                 }
                 let kalive = sessions::view(&s.sessions, i)
@@ -11084,42 +10081,10 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     continue;
                 }
 
-                s.disconnects = s.disconnects.wrapping_add(1);
-                let tenant = sessions::tenant(&s.sessions, i);
-                let stream_hash = sessions::stream_hash(&s.sessions, i);
-                let protocol = sessions::protocol(&s.sessions, i);
-                let session_slot = i as u32;
-                sessions::unbind_conn(&mut s.sessions, i);
-
-                let qbody_len = 1 + 8;
-                let prop_total = wire::QPROP_UNTAGGED_HDR_LEN + qbody_len;
-                if prop_total <= s.out_buf.len() {
-                    wire::encode_qprop_header(
-                        &mut s.out_buf[0..wire::QPROP_HEADER_LEN],
-                        wire::QOP_DISCONNECT,
-                        tenant,
-                        session_slot,
-                    );
-                    let off = wire::QPROP_UNTAGGED_HDR_LEN;
-                    s.out_buf[off] = wire::QDISC_REASON_KEEPALIVE;
-                    s.out_buf[off + 1..off + 9].copy_from_slice(&stream_hash.to_le_bytes());
-                    let shard = sessions::shard(&s.sessions, i);
-                    if try_emit_keyed(
-                        sys,
-                        s.out_proposals,
-                        &s.view,
-                        shard,
-                        &s.out_buf[..prop_total],
-                    ) {
-                        s.proposals_emitted = s.proposals_emitted.wrapping_add(1);
-                        s.hb_prop = s.hb_prop.wrapping_add(1);
-                    }
-                }
-
-                let mut ev = [0u8; 2];
-                ev[0] = AUDIT_DISCONNECT;
-                ev[1] = protocol;
-                try_emit(sys, s.out_audit, wire::MSG_AUDIT_EVENT, &ev);
+                // The codec closes the connection behind it.
+                let reason = [wire::MQTT_REASON_KEEPALIVE];
+                emit_codec_response(s, sys, conn, PROTO_MQTT, PKT_DISCONNECT, 0, &reason);
+                session_ops::end_session(s, sys, i, wire::QDISC_REASON_KEEPALIVE, now);
             }
 
             // ── Phase 5d: MQTT 5 session-expiry sweep.
@@ -11131,15 +10096,24 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             // MSG_SESSION_DROP; the offline queue clears via the same fan-out
             // pattern keyed on session_slot. session_expiry_s == 0 is
             // already short-circuited to a fast-drop in
-            // apply_qop_disconnect so the persisted path never carries
+            // session_ops::apply_disconnect so the persisted path never carries
             // a "0 means immediate" slot. u32::MAX is the "never expire"
             // sentinel (also covers MQTT 3.1.1 clean_session=0 thanks
             // to the propose-side normalisation).
-            for i in 0..MAX_SESSIONS {
+            // Neither sweep runs while a capture reads the state: what it has
+            // read must stay so. Both come round again in a second.
+            let sweep = if snap::still(s) { 0 } else { MAX_SESSIONS };
+            for i in 0..sweep {
                 if !sessions::is_persisted(&s.sessions, i) {
                     continue;
                 }
-                if sessions::is_active(&s.sessions, i) {
+                // Nor one a CONNECT is taking up, nor one whose client the log
+                // has connected through another node: its time starts when
+                // that connection ends.
+                if sessions::is_active(&s.sessions, i)
+                    || sessions::is_transient(&s.sessions, i)
+                    || (s.self_id_stated && sessions::is_connected(&s.sessions, i))
+                {
                     continue;
                 }
                 let expiry_s = sessions::session_expiry_s(&s.sessions, i);
@@ -11155,11 +10129,17 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 if elapsed < deadline_ms {
                     continue;
                 }
+                // A drop the bus refused would leave the subscriptions to
+                // the slot's next session: wait for the next sweep.
+                if !has_room(sys, s.out_topic, APPLY_TOPIC_ROOM) || !messaging_room(s, APPLY_ROOM) {
+                    break;
+                }
 
                 // Purge.
                 sessions::clear_flow(&mut s.sessions, i);
                 let drop_body = (i as u32).to_le_bytes();
                 try_emit(sys, s.out_topic, wire::MSG_SESSION_DROP, &drop_body);
+                end_deliveries(s, sys, i);
                 sessions::clear(&mut s.sessions, i);
                 s.sub_book.clear(i as u32);
             }
@@ -11167,21 +10147,24 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             // ── Phase 5e: deferred Will-message fire sweep.
             //
             // MQTT 5 §3.1.3.2.2 — Will Delay Interval. When
-            // apply_qop_disconnect handles a non-CLEAN disconnect on
+            // session_ops::apply_disconnect handles a non-CLEAN disconnect on
             // a Will-bearing session with `will_delay_ms > 0`, the
             // Will fire is deferred to `now + will_delay_ms`,
             // recorded as `pending_will_fire_at_ms`. The slot keeps
             // its Will fields populated. A fresh CONNECT in the
-            // meantime cancels the deferred fire (apply_qop_connect
-            // clears `pending_will_fire_at_ms`); otherwise this
+            // meantime cancels the deferred fire
+            // (session_ops::apply_connect); otherwise this
             // sweep runs the fire when the deadline elapses.
-            for i in 0..MAX_SESSIONS {
+            for i in 0..sweep {
                 let fire_at = sessions::will_deadline(&s.sessions, i);
                 if fire_at == 0 {
                     continue;
                 }
                 if now < fire_at {
                     continue;
+                }
+                if !has_room(sys, s.out_topic, APPLY_TOPIC_ROOM) || !messaging_room(s, APPLY_ROOM) {
+                    break;
                 }
                 if sessions::will_present(&s.sessions, i) {
                     let t = sessions::tenant(&s.sessions, i);
@@ -11192,51 +10175,21 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
 
+        session_ops::retry_ends(s, sys, now);
+
         // ── Phase 5f: handoff drains — declare DRAINED and export the
         // attachments that reached quiescence this step.
         worker::step(s, sys, now);
 
-        // ── Phase 6: metrics (wire envelope) ──
-        if now.wrapping_sub(s.last_metrics_ms) >= 1000 && s.out_metrics >= 0 {
-            s.last_metrics_ms = now;
-            let mut m = [0u8; 72];
-            m[0..4].copy_from_slice(&s.session_count.to_le_bytes());
-            m[4..8].copy_from_slice(&s.connects.to_le_bytes());
-            m[8..12].copy_from_slice(&s.disconnects.to_le_bytes());
-            m[12..16].copy_from_slice(&s.publishes.to_le_bytes());
-            m[16..20].copy_from_slice(&s.applied.to_le_bytes());
-            m[20..24].copy_from_slice(&s.proposals_emitted.to_le_bytes());
-            m[24..28].copy_from_slice(&s.acks_emitted.to_le_bytes());
-            m[28..32].copy_from_slice(&s.qos2_rec.to_le_bytes());
-            m[32..36].copy_from_slice(&s.qos2_rel.to_le_bytes());
-            m[36..40].copy_from_slice(&s.qos2_comp.to_le_bytes());
-            // Saturation and fencing signals. Each is an invariant an
-            // operator needs to see rising before it becomes an outage:
-            // apply backing up behind a full output edge, completions
-            // arriving for a slot that has moved on, and assignments the
-            // substrate owes but has not delivered.
-            m[40..44].copy_from_slice(&s.apply_output_stalls.to_le_bytes());
-            m[44..48].copy_from_slice(&s.acks_stale_epoch.to_le_bytes());
-            m[48..52].copy_from_slice(&s.correlations_overdue.to_le_bytes());
-            // Tagged proposals Clustor refused, their operations failed
-            // at once rather than left to a timeout.
-            m[60..64].copy_from_slice(&s.proposals_refused_raft.to_le_bytes());
-            // Completions answered "not the committed entry" (its operation
-            // failed for a retry), and applied-run notices lost to a full
-            // spill (must stay 0: their indices resolve as unknown).
-            m[64..68].copy_from_slice(&s.acks_superseded.to_le_bytes());
-            m[68..72].copy_from_slice(&s.applied_notice_drops.to_le_bytes());
-            // Idempotence outcomes. `duplicates` rising is the feature
-            // working — producer retries that would otherwise have been
-            // appended twice. `rejected` rising means a producer is
-            // losing batches to a sequence gap or a fenced epoch, which
-            // is never routine.
+        // ── Phase 6: the 1 Hz clock the sweeps above run on, and metrics ──
+        if now.wrapping_sub(s.last_tick_ms) >= 1000 {
+            s.last_tick_ms = now;
+        }
+        if let Some(report) = s.ring.due(sys, now, 1) {
+            let core = samples(s);
+            report.run(sys, 0, ring_metrics::NODE, &core);
             #[cfg(feature = "kafka")]
-            {
-                m[52..56].copy_from_slice(&s.kafka_idem_duplicates.to_le_bytes());
-                m[56..60].copy_from_slice(&s.kafka_idem_rejected.to_le_bytes());
-            }
-            try_emit(sys, s.out_metrics, wire::MSG_METRICS, &m);
+            report.run(sys, core.len(), ring_metrics::NODE, &kafka_samples(s));
         }
 
         // Returning Burst re-runs the domain's exec rotation within the same

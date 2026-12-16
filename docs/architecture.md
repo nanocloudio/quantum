@@ -109,7 +109,7 @@ consumes them:
 | `gateway` | apply | Generic request envelope and credit-gated admission: consumes tokens on `credit_supply`, emits over-envelope requests on `rejected`. |
 | `admission` | apply | Control-plane proof cache FSM (Fresh/Cached/Stale/Expired) and the dual-token PID controller for proposal admission; emits `credits` and drives `consensus.cp_state`. See [architecture/flow_control.md](architecture/flow_control.md). |
 | `control_plane` | ops | Control-plane bridge emitting proofs, tenant records, capability manifests, and routing epochs. See [architecture/control_plane.md](architecture/control_plane.md) for its current status. |
-| `operations` | ops | Metrics fan-in and the admin/diagnostic surface (`/readyz`, `/why`, `/metrics`, `/admin`) behind wave's `http` module; role-gated admin workflows. |
+| `operations` | ops | The admin and diagnostic surface (`/readyz`, `/why`, `/status`, `/admin`) behind wave's `http` module; role-gated admin workflows. |
 
 The single-node graph in the run guide also wires clustor's
 standalone `partition_router` module, which fans untagged proposals
@@ -126,7 +126,7 @@ governance.
 
 | Module | Domain | Description |
 |--------|--------|-------------|
-| `protocol` | ingest | Composite of five components. Unlike the other composites these genuinely interact: **router** classifies each connection from its first bytes (up to 16) and pins the verdict, and the dispatch table hands the record straight to the owning codec rather than across a graph edge. **mqtt** — 3.1/3.1.1/5.0 parser and framer with MQTT 5 property support (subscription identifiers, topic aliases, user properties, reason strings). **kafka** — binary protocol codec with request/response correlation and API-version negotiation; it writes each connection's answers in request order, whichever component made them and when, with a bound on the requests in flight per connection ([architecture/kafka_adapter.md](architecture/kafka_adapter.md#response-order)). **amqp** — 0-9-1 frame parser: Connection/Channel/Queue/Basic/Confirm methods, content header/body reassembly. Responses arrive on one shared bus, are demuxed by the dispatch table on the session's protocol tag, and are encoded onto one shared `frames_out`. **anchor** is the Fluxor transport-anchor role: it mints a session id per connection, attaches it to a session worker, holds its envelopes across a worker swap and admits the worker's export by its delivery cursors ([architecture/session_continuity.md](architecture/session_continuity.md)). Variants `full` (default) / `mqtt` / `kafka` / `amqp` compile out the codecs a deployment does not serve. |
+| `protocol` | ingest | Composite of five components. Unlike the other composites these genuinely interact: **router** classifies each connection from its first byte, pins the verdict and has a connection that speaks none of the three closed, and the dispatch table hands the record straight to the owning codec rather than across a graph edge. **mqtt** — 3.1/3.1.1/5.0 parser and framer with MQTT 5 property support (subscription identifiers, topic aliases, user properties, reason strings). **kafka** — binary protocol codec with request/response correlation and API-version negotiation; it writes each connection's answers in request order, whichever component made them and when, with a bound on the requests in flight per connection ([architecture/kafka_adapter.md](architecture/kafka_adapter.md#response-order)). **amqp** — 0-9-1 frame parser: Connection/Channel/Queue/Basic/Confirm methods, content header/body reassembly. Responses arrive on one shared bus, are demuxed by the dispatch table on the session's protocol tag, and are encoded onto one shared `frames_out`. **anchor** is the Fluxor transport-anchor role: it mints a session id per connection, attaches it to a session worker, holds its envelopes across a worker swap and admits the worker's export by its delivery cursors ([architecture/session_continuity.md](architecture/session_continuity.md)). Variants `full` (default) / `mqtt` / `kafka` / `amqp` compile out the codecs a deployment does not serve. |
 
 Adapter-level semantics are specified in
 [architecture/mqtt_adapter.md](architecture/mqtt_adapter.md),
@@ -185,7 +185,7 @@ leader. That seam is specified in
 
 | Module | Domain | Description |
 |--------|--------|-------------|
-| `governance` | ops | Composite of four components. **tenants** — tenant policy enforcement over the records `control_plane` emits: per-tenant token buckets, noisy-neighbour detection (sustained overage over 60s triggers disconnect events to `session_processor`), quota signals to `gateway.credit_supply`. **dr** — the disaster-recovery orchestration state machine (checkpoint scheduling, promotion gating); see [architecture/disaster_recovery.md](architecture/disaster_recovery.md) for its current status. **audit** — sequence-numbered, HMAC-SHA256-chained structured events. **telemetry** — dimensional aggregation with cardinality limiting (100 000 unique label sets), forwarding rollups to `operations.ingest`. The tenants and dr components reach audit and telemetry over in-module seam rings rather than graph edges. See [architecture/multi_tenancy.md](architecture/multi_tenancy.md) and [architecture/observability.md](architecture/observability.md). |
+| `governance` | ops | Composite of three components. **tenants** — tenant policy enforcement over the records `control_plane` emits: per-tenant token buckets, noisy-neighbour detection (sustained overage over 60s triggers disconnect events to `session_processor`), quota signals to `gateway.credit_supply`. **dr** — the disaster-recovery orchestration state machine (checkpoint scheduling, promotion gating); see [architecture/disaster_recovery.md](architecture/disaster_recovery.md) for its current status. **audit** — sequence-numbered, HMAC-SHA256-chained structured events. The tenants and dr components reach audit over an in-module seam ring rather than graph edges. See [architecture/multi_tenancy.md](architecture/multi_tenancy.md) and [architecture/observability.md](architecture/observability.md). |
 
 ### Present in the tree, not in any deployment graph
 
@@ -262,8 +262,8 @@ graph TB
     subgraph core0_msg["Core 0 — Ops + Messaging (1ms / 250µs)"]
         control_plane["control_plane<br/><i>CP proofs, tenants,<br/>routing</i>"]
         http["http (wave)<br/><i>diagnostic listener</i>"]
-        operations["operations<br/><i>admin, metrics fan-in</i>"]
-        governance["governance<br/><i>tenants · dr · audit · telemetry</i>"]
+        operations["operations<br/><i>admin, diagnostics</i>"]
+        governance["governance<br/><i>tenants · dr · audit</i>"]
         messaging["messaging<br/><i>dedup · offline · retained</i>"]
     end
 
@@ -315,16 +315,13 @@ graph TB
     governance ==>|disconnects| session_processor
     admission ==>|"cp state"| consensus
 
-    %% Telemetry (best-effort, never on the hot path)
-    session_processor -.->|metrics| operations
-    consensus -.->|metrics| operations
-    durability -.->|metrics| operations
-    admission -.->|metrics| operations
-    governance -.->|rollups| operations
+    %% Readiness
+    consensus -.->|partition state| operations
 ```
 
 Legend: `-->` intra-domain edge, `==>` cross-core edge, `-.->`
-metrics (best-effort, never on the hot path).
+status (never on the hot path). Metrics take no edge: every module
+writes its own to the kernel's telemetry ring.
 
 ## Durability model
 

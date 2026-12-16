@@ -80,6 +80,10 @@ const API_LEAVE_GROUP: i16 = 13;
 const API_SYNC_GROUP: i16 = 14;
 const API_API_VERSIONS: i16 = 18;
 const API_INIT_PRODUCER_ID: i16 = 22;
+/// The counter part of a producer id; the node is above it.
+const PRODUCER_COUNTER: u64 = 0x00FF_FFFF_FFFF;
+/// "Ask again": the one retriable refusal InitProducerId has here.
+const KERR_COORDINATOR_NOT_AVAILABLE: i16 = 15;
 
 /// A request whose answer has not come this long after it became its
 /// connection's oldest closes the connection. Every request is answered
@@ -154,7 +158,7 @@ pub struct Kafka {
     parse_errors: u32,
     resync_resets: u32,
     unsupported_dropped: u32,
-    /// InitProducerId issuance counter (monotonic; broker-local).
+    /// The next producer id's counter, 0 until the first is asked for.
     next_producer_id: u64,
     /// This node's id (param 4), forming the high bits of issued
     /// producer ids so two nodes cannot hand out the same one.
@@ -807,30 +811,42 @@ unsafe fn handle_request(
                 // OUT_OF_ORDER_SEQUENCE_NUMBER. See
                 // `modules/common/cores/kafka_idem_core.rs`.
                 //
-                // Ids are issued from a per-connection counter, NOT a
-                // cluster-wide one: two nodes will hand out the same id, so
-                // this is single-node-correct only. A cluster needs the id
-                // allocated through the control plane.
                 // v0/v1: [throttle][err][producer_id i64][producer_epoch i16]
-                // `[node_id:16][counter:40]`, so ids from different nodes can
-                // never collide. 40 bits is ~1.1e12 producers per node, and
-                // the whole value stays well inside a positive i64 — which
-                // matters because a non-positive producer id means "not
-                // idempotent" to the apply-side check.
                 //
-                // KNOWN GAP: the counter restarts at 1 when a node restarts,
-                // so a node CAN reissue an id it previously handed out. A
-                // producer holding the old one would then share sequence
-                // state with the new holder. Closing that needs the id
-                // allocated through the control plane (or persisted), which
-                // is control-plane work this does not pretend to do.
-                s.next_producer_id = s.next_producer_id.wrapping_add(1);
-                let pid =
-                    (((s.node_id as u64) << 40) | (s.next_producer_id & 0x00FF_FFFF_FFFF)) as i64;
+                // The id is `[node_id:16][counter:40]`, so two nodes never
+                // issue the same one, and always positive: zero or less
+                // means "not idempotent" to the apply-side check.
+                //
+                // What a producer last wrote outlives the node's process, in
+                // the log and its snapshots. A counter that started over
+                // with the process would give a new producer an old one's
+                // id, and its first batches would be answered as duplicates
+                // and never stored; so it starts at a random point.
+                if s.next_producer_id == 0 {
+                    let mut seed = [0u8; 8];
+                    if super::dev_csprng_fill(sys, seed.as_mut_ptr(), seed.len()) >= 0 {
+                        s.next_producer_id = u64::from_le_bytes(seed) & PRODUCER_COUNTER;
+                    }
+                }
+                // Without randomness no id is safe to give: the client is
+                // told to ask again.
+                let err = if s.next_producer_id == 0 {
+                    KERR_COORDINATOR_NOT_AVAILABLE
+                } else {
+                    0
+                };
+                let pid = if err != 0 {
+                    -1
+                } else {
+                    let n = s.next_producer_id;
+                    // Past the top it starts over at 1: 0 means unseeded.
+                    s.next_producer_id = (n.wrapping_add(1) & PRODUCER_COUNTER).max(1);
+                    ((u64::from(s.node_id) << 40) | n) as i64
+                };
                 let mut p = 0usize;
                 s.scratch[p..p + 4].copy_from_slice(&0i32.to_be_bytes());
                 p += 4;
-                s.scratch[p..p + 2].copy_from_slice(&0i16.to_be_bytes());
+                s.scratch[p..p + 2].copy_from_slice(&err.to_be_bytes());
                 p += 2;
                 s.scratch[p..p + 8].copy_from_slice(&pid.to_be_bytes());
                 p += 8;
@@ -1257,16 +1273,16 @@ pub unsafe fn on_response(s: &mut Kafka, sys: &SyscallTable, payload: &[u8]) -> 
     true
 }
 
-/// Fill the component's metric payload. Returns the byte count:
-/// `[requests_decoded][responses_encoded][parse_errors][answers held for
-/// their turn][connections closed for an unanswered request][of them for
-/// an overdue answer]`, each `u32 LE`.
-pub fn metrics(s: &Kafka, m: &mut [u8; 24]) -> usize {
-    m[0..4].copy_from_slice(&s.requests_decoded.to_le_bytes());
-    m[4..8].copy_from_slice(&s.responses_encoded.to_le_bytes());
-    m[8..12].copy_from_slice(&s.parse_errors.to_le_bytes());
-    m[12..16].copy_from_slice(&s.order_held.to_le_bytes());
-    m[16..20].copy_from_slice(&s.order_closed.to_le_bytes());
-    m[20..24].copy_from_slice(&s.order_timeouts.to_le_bytes());
-    24
+/// What this component reports on the telemetry ring. The manifest lists
+/// these names, in this order.
+pub fn samples(s: &Kafka) -> [super::ring_metrics::Sample; 6] {
+    use super::ring_metrics;
+    [
+        ring_metrics::counter("kafka_requests_decoded", i64::from(s.requests_decoded)),
+        ring_metrics::counter("kafka_responses_encoded", i64::from(s.responses_encoded)),
+        ring_metrics::counter("kafka_parse_errors", i64::from(s.parse_errors)),
+        ring_metrics::counter("kafka_answers_held", i64::from(s.order_held)),
+        ring_metrics::counter("kafka_unanswered_closes", i64::from(s.order_closed)),
+        ring_metrics::counter("kafka_answers_overdue", i64::from(s.order_timeouts)),
+    ]
 }

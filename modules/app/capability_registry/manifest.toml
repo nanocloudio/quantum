@@ -51,16 +51,14 @@ name = "query_out"
 direction = "output"
 content_type = "OctetStream"
 
-[[ports]]
-name = "metrics"
-direction = "output"
-content_type = "OctetStream"
-
 [observability]
+# On the kernel telemetry ring: an id is a position in this list, which is
+# each component's `samples()` in turn. `tests/harness/tests/ring_manifest.rs`
+# holds the two to each other.
 metrics = [
-    "bytes_in",
-    "bytes_out",
-    "capabilities_advertised",
-    "lookups",
-    "cache_invalidations",
+    # advertisements and queries
+    "ads_emitted",
+    "queries_handled",
+    "peer_ads_received",
+    "advertisements_rejected",
 ]

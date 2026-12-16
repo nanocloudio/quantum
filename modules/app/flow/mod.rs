@@ -57,8 +57,7 @@
 //!      `scan_interval_ms`.
 //!   7. `backpressure::step` — status to the gateway, at most once per
 //!      second. `prefetch` has no periodic work.
-//!   8. Metrics emission, one component-tagged frame per component,
-//!      once per [`METRICS_INTERVAL_MS`].
+//!   8. Metrics on the kernel's telemetry ring, while something reads it.
 //!
 //! Step effects are reported per component at their original sites; the
 //! module step itself always returns 0.
@@ -72,6 +71,8 @@ use fluxor_abi as abi;
 
 use fluxor_rt::*;
 
+#[path = "../../../target/fluxor/clustor-common/ring_metrics.rs"]
+pub mod ring_metrics;
 #[path = "../../common/wire.rs"]
 pub mod wire;
 
@@ -97,17 +98,6 @@ const FORWARD_BUDGET: u8 = 48;
 /// Largest record any of the four inputs carries, with headroom.
 const READ_BUF: usize = 256;
 
-/// Component identity stamped into the metric envelope's `metric_id`
-/// field so governance's telemetry keys per component rather than by payload
-/// hash (standards `fluxor-modules.md` §8 rule 8).
-const METRIC_ID_ACK: u8 = 0x11;
-const METRIC_ID_BACKPRESSURE: u8 = 0x12;
-const METRIC_ID_PREFETCH: u8 = 0x13;
-
-/// Telemetry cadence, matched to governance's telemetry rollup interval so
-/// each component contributes exactly one sample per rollup window.
-const METRICS_INTERVAL_MS: u64 = 10_000;
-
 #[repr(C)]
 struct ModuleState {
     syscalls: *const SyscallTable,
@@ -115,8 +105,7 @@ struct ModuleState {
     in_durability: i32,
     in_envelope: i32,
     in_rejected: i32,
-    out_metrics: i32,
-    last_metrics_ms: u64,
+    ring: ring_metrics::RingClock,
 
     ack: ack::Ack,
     backpressure: backpressure::Backpressure,
@@ -167,8 +156,7 @@ pub unsafe extern "C" fn module_new(
         s.in_durability = dev_channel_port(sys, 0, 1);
         s.in_envelope = dev_channel_port(sys, 0, 2);
         s.in_rejected = dev_channel_port(sys, 0, 3);
-        s.out_metrics = dev_channel_port(sys, 1, 3);
-        s.last_metrics_ms = 0;
+        s.ring = ring_metrics::RingClock::new();
 
         ack::init(&mut s.ack);
         backpressure::init(&mut s.backpressure);
@@ -186,37 +174,6 @@ pub unsafe extern "C" fn module_new(
         dev_log(sys, 3, b"[bp] init".as_ptr(), 9);
         dev_log(sys, 3, b"[pfc] init".as_ptr(), 10);
         0
-    }
-}
-
-/// Emit one component's metrics under the dimensional envelope
-/// `[dim_flag=1][tenant:u32][protocol:u8][prg:u16][metric_id][payload]`.
-///
-/// # Safety
-///
-/// `sys` must point at a live kernel syscall table.
-unsafe fn emit_metrics(sys: &SyscallTable, chan: i32, metric_id: u8, payload: &[u8]) {
-    if chan < 0 {
-        return;
-    }
-    // Sized to the largest component payload (ack's 36 bytes): a payload
-    // that does not fit is not emitted at all.
-    let mut env = [0u8; 9 + 36];
-    env[0] = 1; // dimensional
-                // tenant/protocol/prg are unset here: these are node-scoped component
-                // counters, not per-tenant series.
-    env[8] = metric_id;
-    let total = 9 + payload.len();
-    if total > env.len() {
-        return;
-    }
-    env[9..total].copy_from_slice(payload);
-    // SAFETY: caller guarantees `sys` is live.
-    unsafe {
-        let poll = (sys.channel_poll)(chan, 0x02);
-        if poll > 0 && (poll as u32 & 0x02) != 0 {
-            wire::channel_write_msg(sys, chan, wire::MSG_METRICS, &env[..total]);
-        }
     }
 }
 
@@ -351,17 +308,21 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         ack::step_timeouts(&mut s.ack, sys, now);
         backpressure::step(&mut s.backpressure, sys, now);
 
-        // ── 8: component-tagged telemetry ────────────────────────────
-        if now.wrapping_sub(s.last_metrics_ms) >= METRICS_INTERVAL_MS {
-            s.last_metrics_ms = now;
-            let mut am = [0u8; 36];
-            let n = ack::metrics(&s.ack, &mut am);
-            emit_metrics(sys, s.out_metrics, METRIC_ID_ACK, &am[..n]);
-            let mut m = [0u8; 28];
-            let n = backpressure::metrics(&s.backpressure, &mut m);
-            emit_metrics(sys, s.out_metrics, METRIC_ID_BACKPRESSURE, &m[..n]);
-            let n = prefetch::metrics(&s.prefetch, &mut m);
-            emit_metrics(sys, s.out_metrics, METRIC_ID_PREFETCH, &m[..n]);
+        // ── 8: telemetry ring ────────────────────────────────────────
+        if let Some(report) = s.ring.due(sys, now, 1) {
+            report.run(sys, 0, ring_metrics::NODE, &ack::samples(&s.ack));
+            report.run(
+                sys,
+                ack::METRICS,
+                ring_metrics::NODE,
+                &backpressure::samples(&s.backpressure),
+            );
+            report.run(
+                sys,
+                ack::METRICS + backpressure::METRICS,
+                ring_metrics::NODE,
+                &prefetch::samples(&s.prefetch),
+            );
         }
 
         // Returning Burst re-runs the domain's exec rotation within the same

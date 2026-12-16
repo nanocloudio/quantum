@@ -25,8 +25,8 @@ capabilities = ["transport.anchor.stream"]
 # The index is the ABI — a graph binds a port by position — so a port is
 # only ever appended. Inputs [0] raw_in [1] responses_in [2] ctrl_in
 # [3] ctrl2_in [4] responses2_in [5] dir_in [6] cmd_in; outputs
-# [0] proposals_out [1] frames_out [2] metrics [3] ctrl_out [4] ctrl2_out
-# [5] proposals2_out [6] dir_out.
+# [0] proposals_out [1] frames_out [2] ctrl_out [3] ctrl2_out
+# [4] proposals2_out [5] dir_out [6] state_out.
 
 # ── inputs ───────────────────────────────────────────────────
 
@@ -110,13 +110,6 @@ rate_class_default = "transaction"
 max_record = 8192
 buffer_size = 16384
 
-# Component-tagged samples under the dimensional metric envelope
-# (metric_id 0x22 = mqtt codec, 0x25 = anchor).
-[[ports]]
-name = "metrics"
-direction = "output"
-content_type = "OctetStream"
-
 [[ports]]
 name = "ctrl_out"
 direction = "output"
@@ -153,7 +146,22 @@ direction = "output"
 content_type = "OctetStream"
 
 [observability]
+# On the kernel telemetry ring: an id is a position in this list, which is
+# each component's `samples()` in turn. `tests/harness/tests/ring_manifest.rs`
+# holds the two to each other.
 metrics = [
-    "attached", "swaps", "relocated", "refused", "cursor_mismatch",
-    "hold_overflows", "packets_decoded", "packets_encoded", "parse_errors",
+    # anchor
+    "attached",
+    "swaps",
+    "relocated",
+    "handoffs_refused",
+    "cursor_mismatch",
+    "hold_overflows",
+    # mqtt codec
+    "mqtt_packets_decoded",
+    "mqtt_packets_encoded",
+    "mqtt_parse_errors",
+    "mqtt_qos2_packets",
+    "mqtt5_publishes",
+    "mqtt_topic_alias_hits",
 ]

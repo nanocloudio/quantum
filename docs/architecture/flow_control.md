@@ -358,6 +358,6 @@ for the module boundaries.
 
 ## Operator surfaces
 
-- The metrics export carries credit headroom, queue depths, and per-protocol backpressure signal counts.
+- The telemetry ring carries credit headroom, queue depths, and per-protocol backpressure signal counts.
 
 

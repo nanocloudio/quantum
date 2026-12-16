@@ -10,6 +10,10 @@
 //! keyed by (tenant, pattern), wildcard patterns hang off a per-tenant
 //! chain. Both use one intrusive link array, so a slot sits on exactly
 //! one chain, and a free stack hands out slots without a scan.
+//!
+//! A subscription names the raft partition it was committed on, which is
+//! how the snapshots of that partition find it (`MSG_SNAP_MARK`): its
+//! export sends them, and an install drops those its image does not name.
 
 #![no_std]
 
@@ -20,6 +24,8 @@ use fluxor_abi as abi;
 
 use fluxor_rt::*;
 
+#[path = "../../../target/fluxor/clustor-common/ring_metrics.rs"]
+pub mod ring_metrics;
 #[path = "../../common/wire.rs"]
 pub mod wire;
 
@@ -28,6 +34,10 @@ pub mod wire;
 /// here, so the routing decision has exactly one definition.
 #[path = "../../common/cores/edge_routing_core.rs"]
 pub mod edge;
+
+/// The snapshot image's record kinds.
+#[path = "../../common/cores/snapshot_image_core.rs"]
+pub mod image;
 
 /// `session_slot` marking a subscription whose session lives on another
 /// PRG. Mirrors `session_processor`'s constant; the two must agree.
@@ -73,20 +83,36 @@ struct Subscription {
     /// nothing on the node that must forward to it, so this is what a
     /// cross-PRG delivery is addressed by.
     stream_hash: u64,
+    /// The filter as the client wrote it; [`Subscription::filter`] is what
+    /// is matched.
     pattern: [u8; MAX_TOPIC],
     pattern_len: u16,
+    /// Bytes of `$share/<group>/` at its front.
+    strip: u16,
     qos: u8,
-    shared_group_id: u16, // 0 = not shared
+    shared_group_id: u64, // 0 = not shared
     remote_prg: u16,      // 0 = local, >0 = cross-PRG
     /// Which session worker on this node delivers to the slot: 0 on
     /// `deliver_out`, 1 on `deliver_out2`. Set from the subscribe
     /// record's worker byte and re-pointed by `MSG_TOPIC_MOVE` when
     /// the session moves in an anchor-preserved handoff.
     worker: u8,
+    /// The raft partition it was committed on, plus one (0 = not said),
+    /// with [`PART_STALE`] while an image of that partition is going in
+    /// and has not named it.
+    part: u8,
     active: u8,
 }
 
+/// On a subscription's partition: the image going in has not named it.
+const PART_STALE: u8 = 0x80;
+
 impl Subscription {
+    /// The topic filter, without a shared subscription's prefix.
+    fn filter(&self) -> &[u8] {
+        &self.pattern[usize::from(self.strip)..usize::from(self.pattern_len)]
+    }
+
     const fn zero() -> Self {
         Self {
             tenant: 0,
@@ -94,10 +120,12 @@ impl Subscription {
             session_slot: 0,
             pattern: [0; MAX_TOPIC],
             pattern_len: 0,
+            strip: 0,
             qos: 0,
             shared_group_id: 0,
             remote_prg: 0,
             worker: 0,
+            part: 0,
             active: 0,
         }
     }
@@ -106,7 +134,7 @@ impl Subscription {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SharedGroup {
-    group_id: u16,
+    group_id: u64,
     tenant: u32,
     member_slots: [u32; 16],
     member_count: u8,
@@ -132,7 +160,6 @@ struct ModuleState {
     syscalls: *const SyscallTable,
     in_op: i32,
     out_deliver: i32,
-    out_metrics: i32,
     /// Deliveries for subscriptions held by session worker 1 (the
     /// standby of a handoff pair). Unwired (-1) on a one-worker node,
     /// where every delivery goes to `deliver_out`.
@@ -177,11 +204,16 @@ struct ModuleState {
     /// A publish whose fan-out a full deliver edge stopped, resumed at the
     /// subscription it stopped on before anything more is read.
     fanout: Fanout,
+    /// A snapshot export the deliver edge has not taken all of, resumed
+    /// before anything more is read: the partition it is of, plus one, and
+    /// the next slot to look at.
+    export_part: u8,
+    export_next: usize,
     /// Fan-outs a full deliver edge stopped (each counted once).
     fanouts_held: u32,
     shared_deliveries: u32,
     last_emit_index: u64,
-    last_metrics_ms: u64,
+    ring: ring_metrics::RingClock,
     // MAX_TOPIC_MSG sized to admit a worst-case MSG_TOPIC_PUBLISH
     // carrying a 4 KiB MQTT packet from `protocol::mqtt`
     // (`protocol::mqtt`'s MAX_PACKET) plus topic + envelope overhead.
@@ -263,27 +295,28 @@ fn shared_member_index(topic_hash: u64, publish_ordinal: u64, member_count: u8, 
     (h % member_count as u64) as u8
 }
 
-/// Detect if a subscription pattern is a shared subscription (MQTT 5 $share/group/topic).
-/// Returns (group_id_hash_as_u16, stripped_pattern_offset).
-fn parse_shared_prefix(pat: &[u8]) -> (u16, usize) {
-    if pat.len() >= 7 && &pat[..7] == b"$share/" {
-        let mut i = 7;
-        while i < pat.len() && pat[i] != b'/' {
-            i += 1;
-        }
-        if i < pat.len() && pat[i] == b'/' && i > 7 {
-            let group_hash = wire::fnv1a_64(&pat[7..i]) as u16;
-            // Avoid 0 (reserved for "not shared")
-            return (if group_hash == 0 { 1 } else { group_hash }, i + 1);
-        }
-    }
-    (0, 0)
+/// Detect a shared subscription, `$share/<name>/<filter>` (MQTT 5 §4.8.2).
+/// Returns its group and the length of the prefix before the filter; 0 for
+/// both when it is not one. The name AND the filter make the group: two
+/// filters under one name are two groups, each with its own copy of a
+/// message.
+fn parse_shared_prefix(pat: &[u8]) -> (u64, usize) {
+    const SHARE: &[u8] = b"$share/";
+    let Some(at) = pat
+        .strip_prefix(SHARE)
+        .and_then(|rest| rest.iter().position(|&b| b == b'/'))
+        .filter(|&at| at > 0)
+    else {
+        return (0, 0);
+    };
+    // Avoid 0 (reserved for "not shared")
+    (wire::fnv1a_64(pat).max(1), SHARE.len() + at + 1)
 }
 
 fn session_has_shared_subscription(
     subs: &[Subscription; MAX_SUBS],
     tenant: u32,
-    group_id: u16,
+    group_id: u64,
     session: u32,
 ) -> bool {
     subs.iter().any(|sub| {
@@ -297,7 +330,7 @@ fn session_has_shared_subscription(
 fn remove_shared_member(
     shared: &mut [SharedGroup; MAX_SHARED_GROUPS],
     tenant: u32,
-    group_id: u16,
+    group_id: u64,
     session: u32,
 ) {
     let Some(group) = shared
@@ -349,7 +382,7 @@ fn wild_bucket(tenant: u32) -> usize {
 /// zeroed slot resolves to the wrong chain.
 fn chain_head(s: &mut ModuleState, i: usize) -> &mut Link {
     let sub = &s.subs[i];
-    let pat = &sub.pattern[..sub.pattern_len as usize];
+    let pat = sub.filter();
     if is_wildcard(pat) {
         &mut s.wild_head[wild_bucket(sub.tenant)]
     } else {
@@ -416,6 +449,208 @@ fn retire_subscription(s: &mut ModuleState, i: usize) {
     s.free_stack[s.free_len as usize] = i as u16;
     s.free_len += 1;
     s.subs_count = s.subs_count.saturating_sub(1);
+}
+
+/// Retire slot `i` and, when its session has no other subscription in the
+/// slot's shared group, the session's membership.
+fn end_subscription(s: &mut ModuleState, i: usize) {
+    let (tenant, group_id, session) = (
+        s.subs[i].tenant,
+        s.subs[i].shared_group_id,
+        s.subs[i].session_slot,
+    );
+    retire_subscription(s, i);
+    if group_id != 0 && !session_has_shared_subscription(&s.subs, tenant, group_id, session) {
+        remove_shared_member(&mut s.shared, tenant, group_id, session);
+    }
+}
+
+/// The chain a tenant's `filter` lives on, from its head.
+fn chain_for(s: &ModuleState, tenant: u32, filter: &[u8]) -> Link {
+    if is_wildcard(filter) {
+        s.wild_head[wild_bucket(tenant)]
+    } else {
+        s.exact_head[exact_bucket(tenant, wire::fnv1a_64(filter))]
+    }
+}
+
+/// Make `session` a member of a shared group, in a free group slot when the
+/// group has none.
+fn add_shared_member(
+    shared: &mut [SharedGroup; MAX_SHARED_GROUPS],
+    tenant: u32,
+    group_id: u64,
+    session: u32,
+) {
+    let at = shared
+        .iter()
+        .position(|g| g.active == 1 && g.group_id == group_id && g.tenant == tenant);
+    if let Some(g) = at.map(|i| &mut shared[i]) {
+        let n = usize::from(g.member_count);
+        if !g.member_slots.iter().take(n).any(|&m| m == session) {
+            if let Some(m) = g.member_slots.get_mut(n) {
+                *m = session;
+                g.member_count += 1;
+            }
+        }
+        return;
+    }
+    if let Some(g) = shared.iter_mut().find(|g| g.active == 0) {
+        *g = SharedGroup {
+            group_id,
+            tenant,
+            member_slots: [0; 16],
+            member_count: 1,
+            next_round_robin: 0,
+            active: 1,
+        };
+        g.member_slots[0] = session;
+    }
+}
+
+/// `MSG_TOPIC_SUBSCRIBE`, its body in `s.buf[..plen]`. A filter the session
+/// is already subscribed to is the same subscription with a new QoS (MQTT
+/// 3.1.1 §3.8.4, 5.0 §3.8.4), so a client that subscribes again, and an
+/// image that names a subscription this node already holds, leave one.
+fn subscribe(s: &mut ModuleState, plen: usize) {
+    if plen < 12 {
+        return;
+    }
+    let tenant = u32::from_le_bytes([s.buf[0], s.buf[1], s.buf[2], s.buf[3]]);
+    let session = u32::from_le_bytes([s.buf[4], s.buf[5], s.buf[6], s.buf[7]]);
+    let qos = s.buf[8];
+    // The worker that holds the subscriber's session.
+    let worker = s.buf[9];
+    let pat_len = u16::from_le_bytes([s.buf[10], s.buf[11]]) as usize;
+    if 12 + pat_len > plen || pat_len > MAX_TOPIC {
+        return;
+    }
+    let mut sub = Subscription::zero();
+    for (d, b) in sub.pattern.iter_mut().zip(&s.buf[12..12 + pat_len]) {
+        *d = *b;
+    }
+    // After the filter: the stream hash, then the partition. One without
+    // them names no remote subscriber and no partition rather than a wrong
+    // one.
+    let mut hash = [0u8; 8];
+    let tail = &s.buf[12 + pat_len..plen];
+    if let Some(h) = tail.first_chunk::<8>() {
+        hash = *h;
+    }
+    sub.part = tail.get(8).copied().unwrap_or(0);
+    // Check for MQTT 5 shared subscription prefix
+    let (group_id, strip) = parse_shared_prefix(&sub.pattern[..pat_len]);
+    sub.tenant = tenant;
+    sub.session_slot = session;
+    sub.stream_hash = u64::from_le_bytes(hash);
+    sub.pattern_len = pat_len as u16;
+    sub.strip = strip as u16;
+    sub.qos = qos;
+    sub.shared_group_id = group_id;
+    sub.worker = worker;
+    sub.active = 1;
+    // Subscription ownership. An exact-topic subscription belongs to the
+    // PRG that owns that topic's shard, so a publish reaching that PRG can
+    // find its subscribers without a broadcast.
+    //
+    // A WILDCARD subscription cannot belong to one shard — it spans topics
+    // that hash to many PRGs — so it stays local to every PRG and each
+    // matches it against the topics it owns. `local_prg` records that
+    // deliberately, so the field carries the placement rather than a
+    // constant.
+    sub.remote_prg = if is_wildcard(sub.filter()) {
+        s.view.view.local_prg
+    } else {
+        topic_to_prg(&s.view, tenant, sub.filter())
+    };
+
+    let mut cur = chain_for(s, tenant, sub.filter());
+    while cur != 0 {
+        let i = cur as usize - 1;
+        let held = &s.subs[i];
+        if held.tenant == tenant
+            && held.session_slot == session
+            && (session != SESSION_SLOT_REMOTE || held.stream_hash == sub.stream_hash)
+            && held.shared_group_id == group_id
+            && held.filter() == sub.filter()
+        {
+            // On the same chain still: only what it says changes.
+            s.subs[i] = sub;
+            return;
+        }
+        cur = s.next[i];
+    }
+    let Some(i) = index_alloc(s) else {
+        return;
+    };
+    s.subs[i] = sub;
+    s.subs_count = s.subs_count.wrapping_add(1);
+    index_link(s, i);
+    if group_id != 0 {
+        add_shared_member(&mut s.shared, tenant, group_id, session);
+    }
+}
+
+/// `MSG_SNAP_MARK`: what an image of `partition` going in, or a capture of
+/// it, asks of the subscriptions it carries.
+fn snap_mark(s: &mut ModuleState, partition: u8, mark: u8) {
+    let part = (partition & !PART_STALE).wrapping_add(1);
+    match mark {
+        wire::SNAP_MARK_BEGIN => {
+            for sub in s.subs.iter_mut() {
+                if sub.active == 1 && sub.part == part {
+                    sub.part |= PART_STALE;
+                }
+            }
+        }
+        wire::SNAP_MARK_END => {
+            for i in 0..MAX_SUBS {
+                if s.subs[i].active == 1 && s.subs[i].part == part | PART_STALE {
+                    end_subscription(s, i);
+                }
+            }
+        }
+        wire::SNAP_MARK_EXPORT => {
+            s.export_part = part;
+            s.export_next = 0;
+        }
+        _ => {}
+    }
+}
+
+/// Send the subscriptions an export is owed, from where it stopped, and
+/// then its end. `true` once all of it has gone.
+///
+/// # Safety
+///
+/// Caller must supply a valid `&SyscallTable` per the module ABI.
+unsafe fn export(s: &mut ModuleState, sys: &SyscallTable) -> bool {
+    if s.out_deliver < 0 {
+        s.export_part = 0;
+        return true;
+    }
+    let mut rec = [0u8; 1 + 4 + 8 + 1 + MAX_TOPIC];
+    while s.export_next < MAX_SUBS {
+        let sub = &s.subs[s.export_next];
+        if sub.active == 1 && sub.part == s.export_part {
+            rec[0] = image::IMG_SUBSCRIPTION;
+            rec[1..5].copy_from_slice(&sub.tenant.to_le_bytes());
+            rec[5..13].copy_from_slice(&sub.stream_hash.to_le_bytes());
+            rec[13] = sub.qos;
+            rec[14..].copy_from_slice(&sub.pattern);
+            let n = 14 + usize::from(sub.pattern_len);
+            if wire::channel_write_msg(sys, s.out_deliver, wire::MSG_SNAP_RECORD, &rec[..n]) <= 0 {
+                return false;
+            }
+        }
+        s.export_next += 1;
+    }
+    let end = [s.export_part - 1];
+    if wire::channel_write_msg(sys, s.out_deliver, wire::MSG_SNAP_END, &end) <= 0 {
+        return false;
+    }
+    s.export_part = 0;
+    true
 }
 
 /// Consume control-plane routing updates: the placement epoch and the
@@ -574,13 +809,13 @@ unsafe fn deliver_match(
         return Delivered::Done;
     }
     // Envelope to session_processor:
-    //   [session_slot:u32][sub_qos:u8][_pad:u8;3]
+    //   [session_slot:u32][sub_qos:u8][from:u8][_pad:u8;2]
     //   [tenant:u32][topic_len:u16][topic][payload]
     // sub_qos = min(pub_qos, granted_sub_qos) per MQTT 3.1.1 §3.8.4.
-    // The pub_qos+pad bytes in the incoming MSG_TOPIC_PUBLISH envelope
-    // are stripped here so the downstream layout stays compact.
+    // The pub_qos and partition bytes of the incoming MSG_TOPIC_PUBLISH
+    // envelope move into the delivery's own header.
     let effective_qos = pub_qos.min(s.subs[i].qos);
-    // Strip 2 bytes (pub_qos + pad) from the input.
+    // Strip 2 bytes (pub_qos + partition) from the input.
     let downstream_payload_len = plen - 2;
     let total = 8 + downstream_payload_len;
     if total > s.out_buf.len() {
@@ -588,7 +823,9 @@ unsafe fn deliver_match(
     }
     s.out_buf[0..4].copy_from_slice(&s.subs[i].session_slot.to_le_bytes());
     s.out_buf[4] = effective_qos;
-    s.out_buf[5..8].fill(0);
+    // The partition that carried the publish, as it came.
+    s.out_buf[wire::DELIVERY_FROM] = s.buf[5];
+    s.out_buf[6..8].fill(0);
     s.out_buf[8..12].copy_from_slice(&s.buf[0..4]);
     s.out_buf[12..total].copy_from_slice(&s.buf[6..plen]);
     // The port is the subscriber's worker's; a second worker's port that
@@ -645,15 +882,11 @@ unsafe fn fan_out(s: &mut ModuleState, sys: &SyscallTable) -> bool {
         let sub = &s.subs[i];
         let matches = sub.tenant == f.tenant
             && if f.wild {
-                wire::mqtt_topic_match(
-                    &sub.pattern[..sub.pattern_len as usize],
-                    &s.buf[8..8 + topic_len],
-                )
+                wire::mqtt_topic_match(sub.filter(), &s.buf[8..8 + topic_len])
             } else {
                 // An exact pattern matches by byte equality and nothing
                 // else; the bucket hash is only a hint.
-                sub.pattern_len as usize == topic_len
-                    && sub.pattern[..topic_len] == s.buf[8..8 + topic_len]
+                sub.filter() == &s.buf[8..8 + topic_len]
             };
         if matches
             && deliver_match(
@@ -707,9 +940,9 @@ pub unsafe extern "C" fn module_new(
         s.syscalls = sys;
         s.in_op = in_chan;
         s.out_deliver = out_chan;
-        s.out_metrics = dev_channel_port(sys, 1, 1);
+        s.ring = ring_metrics::RingClock::new();
         // Declared LAST in the manifest so nothing above renumbers.
-        s.out_deliver2 = dev_channel_port(sys, 1, 2);
+        s.out_deliver2 = dev_channel_port(sys, 1, 1);
         s.moves = 0;
         s.view = edge::EdgeMap::new(0, 0);
         s.routing_fenced = 0;
@@ -718,6 +951,8 @@ pub unsafe extern "C" fn module_new(
         s.shared_hash_seed = 0x51_EC_A5_E1; // versioned
         s.fanout = Fanout::none();
         s.fanouts_held = 0;
+        s.export_part = 0;
+        s.export_next = 0;
         for i in 0..MAX_SUBS {
             s.subs[i] = Subscription::zero();
         }
@@ -728,6 +963,21 @@ pub unsafe extern "C" fn module_new(
         dev_log(sys, 3, b"[topic] init".as_ptr(), 12);
         0
     }
+}
+
+/// What this module reports on the telemetry ring. `routing_fenced` moves
+/// only while a shard is mid-transfer; `routing_stale` rising steadily means
+/// the control plane is republishing an epoch it already sent. The manifest lists
+/// these names, in this order.
+fn samples(s: &ModuleState) -> [ring_metrics::Sample; 6] {
+    [
+        ring_metrics::gauge("subscriptions", i64::from(s.subs_count)),
+        ring_metrics::counter("publishes_routed", i64::from(s.publishes)),
+        ring_metrics::counter("deliveries", i64::from(s.deliveries)),
+        ring_metrics::counter("shared_deliveries", i64::from(s.shared_deliveries)),
+        ring_metrics::counter("routing_fenced", i64::from(s.routing_fenced)),
+        ring_metrics::counter("routing_stale", i64::from(s.routing_stale)),
+    ]
 }
 
 /// PIC module ABI entry: run one scheduler step against this instance.
@@ -754,8 +1004,12 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // session_processor.topic_out → topic_engine.op_in.
         // A fan-out the deliver edge stopped goes on first; the op input
         // is read only once it has gone, so publishes reach each
-        // subscriber in order and the index it walks stays as it was.
-        if s.in_op >= 0 && (!s.fanout.owed || fan_out(s, sys)) {
+        // subscriber in order and the index it walks stays as it was. So
+        // with an export: what it sends is the index as its mark found it.
+        if s.in_op >= 0
+            && (!s.fanout.owed || fan_out(s, sys))
+            && (s.export_part == 0 || export(s, sys))
+        {
             for _ in 0..16 {
                 let poll = (sys.channel_poll)(s.in_op, 0x01);
                 if poll <= 0 || (poll as u32 & 0x01) == 0 {
@@ -772,115 +1026,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
                 if mt == wire::MSG_TOPIC_SUBSCRIBE {
                     dev_log(sys, 3, b"[topic] SUB".as_ptr(), 11);
-                    if plen < 12 {
-                        continue;
-                    }
-                    let plen = plen as usize;
-
-                    let tenant = u32::from_le_bytes([s.buf[0], s.buf[1], s.buf[2], s.buf[3]]);
-                    let session = u32::from_le_bytes([s.buf[4], s.buf[5], s.buf[6], s.buf[7]]);
-                    let qos = s.buf[8];
-                    // The worker that holds the subscriber's session.
-                    let worker = s.buf[9];
-                    let pat_len = u16::from_le_bytes([s.buf[10], s.buf[11]]) as usize;
-                    if 12 + pat_len > plen || pat_len > MAX_TOPIC {
-                        continue;
-                    }
-                    let pattern = &s.buf[12..12 + pat_len];
-                    // `stream_hash` is appended after the pattern. A
-                    // record without it is from a build that predates
-                    // cross-PRG delivery; treat it as 0, which resolves
-                    // to no remote subscriber rather than a wrong one.
-                    let stream_hash = if 12 + pat_len + 8 <= plen {
-                        let b = &s.buf[12 + pat_len..12 + pat_len + 8];
-                        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-                    } else {
-                        0
-                    };
-
-                    // Check for MQTT 5 shared subscription prefix
-                    let (group_id, strip_offset) = parse_shared_prefix(pattern);
-                    let effective_pat = &pattern[strip_offset..];
-                    let effective_len = effective_pat.len();
-
-                    // Subscription ownership. An exact-topic
-                    // subscription belongs to the PRG that owns that
-                    // topic's shard, so a publish reaching that PRG can
-                    // find its subscribers without a broadcast.
-                    //
-                    // A WILDCARD subscription cannot belong to one
-                    // shard — it spans topics that hash to many PRGs —
-                    // so it stays local to every PRG and each matches
-                    // it against the topics it owns. `local_prg`
-                    // records that deliberately, so the field carries
-                    // the placement rather than a constant.
-                    let remote_prg = if is_wildcard(effective_pat) {
-                        s.view.view.local_prg
-                    } else {
-                        topic_to_prg(&s.view, tenant, effective_pat)
-                    };
-
-                    let Some(i) = index_alloc(s) else {
-                        continue;
-                    };
-                    let effective_pat = &s.buf[12 + strip_offset..12 + pat_len];
-                    s.subs[i].tenant = tenant;
-                    s.subs[i].session_slot = session;
-                    s.subs[i].stream_hash = stream_hash;
-                    s.subs[i].qos = qos;
-                    s.subs[i].shared_group_id = group_id;
-                    s.subs[i].remote_prg = remote_prg;
-                    s.subs[i].worker = worker;
-                    s.subs[i].pattern_len = effective_len as u16;
-                    s.subs[i].pattern[..effective_len].copy_from_slice(effective_pat);
-                    s.subs[i].active = 1;
-                    s.subs_count = s.subs_count.wrapping_add(1);
-                    index_link(s, i);
-
-                    // Add to shared group membership
-                    if group_id != 0 {
-                        let mut found = false;
-                        for g in 0..MAX_SHARED_GROUPS {
-                            if s.shared[g].active == 1
-                                && s.shared[g].group_id == group_id
-                                && s.shared[g].tenant == tenant
-                            {
-                                let mut already_member = false;
-                                for i in 0..s.shared[g].member_count as usize {
-                                    if s.shared[g].member_slots[i] == session {
-                                        already_member = true;
-                                        break;
-                                    }
-                                }
-                                if !already_member
-                                    && (s.shared[g].member_count as usize)
-                                        < s.shared[g].member_slots.len()
-                                {
-                                    s.shared[g].member_slots[s.shared[g].member_count as usize] =
-                                        session;
-                                    s.shared[g].member_count += 1;
-                                }
-                                found = true;
-                                break;
-                            }
-                        }
-                        if !found {
-                            for g in 0..MAX_SHARED_GROUPS {
-                                if s.shared[g].active == 0 {
-                                    s.shared[g] = SharedGroup {
-                                        group_id,
-                                        tenant,
-                                        member_slots: [0; 16],
-                                        member_count: 1,
-                                        next_round_robin: 0,
-                                        active: 1,
-                                    };
-                                    s.shared[g].member_slots[0] = session;
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                    subscribe(s, plen as usize);
                 } else if mt == wire::MSG_TOPIC_UNSUBSCRIBE {
                     if plen < 10 {
                         continue;
@@ -904,15 +1050,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     let effective_pat = &pat_copy[..effective_len];
 
                     // Only the chain this pattern lives on can hold it.
-                    // Every match is retired, so a session that
-                    // subscribed the same filter twice is left with
-                    // none of them.
-                    let mut cur = if is_wildcard(effective_pat) {
-                        s.wild_head[wild_bucket(tenant)]
-                    } else {
-                        s.exact_head[exact_bucket(tenant, wire::fnv1a_64(effective_pat))]
-                    };
-                    let mut removed = false;
+                    let mut cur = chain_for(s, tenant, effective_pat);
                     while cur != 0 {
                         let i = cur as usize - 1;
                         cur = s.next[i];
@@ -920,24 +1058,15 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         if sub.tenant != tenant
                             || sub.session_slot != session
                             || sub.shared_group_id != group_id
-                            || sub.pattern_len as usize != effective_len
-                            || &sub.pattern[..effective_len] != effective_pat
+                            || sub.filter() != effective_pat
                         {
                             continue;
                         }
-                        retire_subscription(s, i);
-                        removed = true;
-                    }
-
-                    if group_id != 0
-                        && removed
-                        && !session_has_shared_subscription(&s.subs, tenant, group_id, session)
-                    {
-                        remove_shared_member(&mut s.shared, tenant, group_id, session);
+                        end_subscription(s, i);
                     }
                 } else if mt == wire::MSG_TOPIC_PUBLISH {
                     dev_log(sys, 3, b"[topic] PUB".as_ptr(), 11);
-                    // ── PUBLISH [tenant:u32][pub_qos:u8][_pad:u8][topic_len:u16][topic][payload] ──
+                    // ── PUBLISH [tenant:u32][pub_qos:u8][from:u8][topic_len:u16][topic][payload] ──
                     if plen < 8 {
                         continue;
                     }
@@ -1005,16 +1134,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         let slot = u32::from_le_bytes([s.buf[0], s.buf[1], s.buf[2], s.buf[3]]);
                         for i in 0..MAX_SUBS {
                             if s.subs[i].active == 1 && s.subs[i].session_slot == slot {
-                                let tenant = s.subs[i].tenant;
-                                let group_id = s.subs[i].shared_group_id;
-                                retire_subscription(s, i);
-                                if group_id != 0
-                                    && !session_has_shared_subscription(
-                                        &s.subs, tenant, group_id, slot,
-                                    )
-                                {
-                                    remove_shared_member(&mut s.shared, tenant, group_id, slot);
-                                }
+                                end_subscription(s, i);
                             }
                         }
                     }
@@ -1036,42 +1156,18 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                             }
                         }
                     }
-                } else if mt == wire::MSG_APPLY_RESET_FANOUT {
-                    // Apply-pipeline reset (docs/architecture/apply_path.md
-                    // §Apply-pipeline reset). Wipe all subscriptions and
-                    // shared-group state. Snapshot install will repopulate;
-                    // until then state rebuilds from the next
-                    // MSG_TOPIC_SUBSCRIBE flow.
-                    for i in 0..MAX_SUBS {
-                        s.subs[i] = Subscription::zero();
-                    }
-                    index_reset(s);
-                    s.subs_count = 0;
-                    for i in 0..MAX_SHARED_GROUPS {
-                        s.shared[i] = SharedGroup::zero();
+                } else if mt == wire::MSG_SNAP_MARK && plen >= 2 {
+                    let (partition, mark) = (s.buf[0], s.buf[1]);
+                    snap_mark(s, partition, mark);
+                    if s.export_part != 0 && !export(s, sys) {
+                        break;
                     }
                 } // end if mt == MSG_TOPIC_PUBLISH else chain
             } // end for loop
         } // end if s.in_op >= 0
 
-        // Metrics
-        if now.wrapping_sub(s.last_metrics_ms) >= 1000 && s.out_metrics >= 0 {
-            s.last_metrics_ms = now;
-            let mut m = [0u8; 24];
-            m[0..4].copy_from_slice(&s.subs_count.to_le_bytes());
-            m[4..8].copy_from_slice(&s.publishes.to_le_bytes());
-            m[8..12].copy_from_slice(&s.deliveries.to_le_bytes());
-            m[12..16].copy_from_slice(&s.shared_deliveries.to_le_bytes());
-            // Routing health. `fenced` should be non-zero only while a
-            // shard is mid-transfer; `stale` counts placement updates
-            // ignored as not-newer, which rising steadily means the
-            // control plane is republishing an epoch it already sent.
-            m[16..20].copy_from_slice(&s.routing_fenced.to_le_bytes());
-            m[20..24].copy_from_slice(&s.routing_stale.to_le_bytes());
-            let p = (sys.channel_poll)(s.out_metrics, 0x02);
-            if p > 0 && (p as u32 & 0x02) != 0 {
-                wire::channel_write_msg(sys, s.out_metrics, wire::MSG_METRICS, &m);
-            }
+        if let Some(report) = s.ring.due(sys, now, 1) {
+            report.run(sys, 0, ring_metrics::NODE, &samples(s));
         }
 
         // Returning Burst re-runs the domain's exec rotation within the same

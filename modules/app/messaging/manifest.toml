@@ -28,7 +28,8 @@ hardware_targets = ["bcm2712", "linux"]
 #   MSG_OFFLINE_RECONNECT  → offline
 #   MSG_RETAINED_WRITE     → retained
 #   MSG_RETAINED_READ      → retained
-#   MSG_APPLY_RESET_FANOUT → all three (apply-pipeline reset)
+#   MSG_SNAP_MARK          → all three (a partition's snapshot)
+#   MSG_SNAP_RECORD        → dedup, offline
 # Any other frame type is ignored — this is a shared bus.
 [[ports]]
 name = "op_in"
@@ -37,30 +38,37 @@ content_type = "OctetStream"
 
 # ── outputs ──────────────────────────────────────────────────
 
-# Reply bus: MSG_DEDUP_RESULT, MSG_OFFLINE_DRAIN, MSG_RETAINED_READ.
+# Reply bus: MSG_DEDUP_RESULT, MSG_OFFLINE_DRAIN, MSG_RETAINED_READ, and
+# while a snapshot is captured MSG_SNAP_RECORD and MSG_SNAP_END.
 [[ports]]
 name = "result_out"
 direction = "output"
 content_type = "OctetStream"
 
-# Component-tagged samples under the dimensional metric envelope
-# `[dim_flag=1][tenant:u32][protocol:u8][prg:u16][metric_id][payload]`,
-# where metric_id is 1=dedup, 2=offline, 3=retained, so the aggregator
-# keys per component instead of by payload hash (§8 rule 8). One frame
-# per component per 10s rollup window.
-[[ports]]
-name = "metrics"
-direction = "output"
-content_type = "OctetStream"
-
 [observability]
-# Per component: dedup (checks, hits, inserts, evicted, earliest_index),
-# offline (enqueued, drained, expired, earliest_index, active),
-# retained (writes, reads, hits, active).
+# On the kernel telemetry ring: an id is a position in this list, which is
+# each component's `samples()` in turn. `tests/harness/tests/ring_manifest.rs`
+# holds the two to each other.
 metrics = [
-    "checks", "hits", "inserts", "evicted", "earliest_index",
-    "enqueued", "drained", "expired", "active",
-    "writes", "reads",
+    # dedup
+    "dedup_checks",
+    "dedup_hits",
+    "dedup_inserts",
+    "dedup_evicted",
+    "dedup_phase_updates",
+    "dedup_phase_unknown",
+    "dedup_refused",
+    # offline
+    "offline_enqueued",
+    "offline_drained",
+    "offline_expired",
+    "offline_live",
+    # retained
+    "retained_writes",
+    "retained_reads",
+    "retained_hits",
+    "retained_live",
+    "retained_refused",
 ]
 
 # Session worker 1's op bus and its replies — the standby of an

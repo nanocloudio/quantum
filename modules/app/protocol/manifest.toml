@@ -92,27 +92,43 @@ rate_class_default = "transaction"
 max_record = 8192
 buffer_size = 16384
 
-# Component-tagged samples under the dimensional metric envelope
-# `[dim_flag=1][tenant:u32][protocol:u8][prg:u16][metric_id][payload]`,
-# where metric_id is 0x21=router, 0x22=mqtt, 0x23=kafka, 0x24=amqp, so
-# the aggregator keys per component instead of by payload hash
-# (§8 rule 8). One frame per component per 10s rollup window.
-[[ports]]
-name = "metrics"
-direction = "output"
-content_type = "OctetStream"
-
 [observability]
-# Per component: router (per-protocol classification counts,
-# unclassified), and each codec's decode/encode/error counters; the
-# Kafka codec adds its response-order counters (answers held for their
-# turn, connections closed for a request never answered, of them for an
-# overdue answer).
+# On the kernel telemetry ring: an id is a position in this list, which is
+# each component's `samples()` in turn. `tests/harness/tests/ring_manifest.rs`
+# holds the two to each other.
 metrics = [
-    "classified_mqtt", "classified_kafka", "classified_amqp",
+    # router
+    "classified_mqtt",
+    "classified_kafka",
+    "classified_amqp",
     "unclassified",
-    "packets_decoded", "packets_encoded", "parse_errors",
-    "kafka_answers_held", "kafka_unanswered_closes", "kafka_answers_overdue",
+    "connection_table_full",
+    # anchor
+    "attached",
+    "swaps",
+    "relocated",
+    "handoffs_refused",
+    "cursor_mismatch",
+    "hold_overflows",
+    # mqtt
+    "mqtt_packets_decoded",
+    "mqtt_packets_encoded",
+    "mqtt_parse_errors",
+    "mqtt_qos2_packets",
+    "mqtt5_publishes",
+    "mqtt_topic_alias_hits",
+    # kafka: answers held for their turn, connections closed for a request
+    # never answered, and of those the ones closed for an overdue answer
+    "kafka_requests_decoded",
+    "kafka_responses_encoded",
+    "kafka_parse_errors",
+    "kafka_answers_held",
+    "kafka_unanswered_closes",
+    "kafka_answers_overdue",
+    # amqp
+    "amqp_frames_decoded",
+    "amqp_responses_encoded",
+    "amqp_parse_errors",
 ]
 
 # Raft leader hints (MSG_LEADER_HINT). Metadata names the current leader

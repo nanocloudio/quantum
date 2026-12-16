@@ -205,12 +205,18 @@ pub unsafe fn step(s: &mut Tenants, sys: &SyscallTable, out: &mut super::Outbox)
                     }
                 }
             }
-
-            let mut m = [0u8; 12];
-            m[0..4].copy_from_slice(&s.records_applied.to_le_bytes());
-            m[4..8].copy_from_slice(&s.quota_violations.to_le_bytes());
-            m[8..12].copy_from_slice(&s.disconnects.to_le_bytes());
-            out.metrics.push(wire::MSG_METRICS, &m);
         }
     }
+}
+
+/// What this component reports on the telemetry ring. The manifest lists
+/// these names, in this order.
+pub fn samples(s: &Tenants) -> [super::ring_metrics::Sample; 4] {
+    use super::ring_metrics;
+    [
+        ring_metrics::counter("records_applied", i64::from(s.records_applied)),
+        ring_metrics::counter("quota_violations", i64::from(s.quota_violations)),
+        ring_metrics::counter("tenant_disconnects", i64::from(s.disconnects)),
+        ring_metrics::counter("charges", s.charges as i64),
+    ]
 }

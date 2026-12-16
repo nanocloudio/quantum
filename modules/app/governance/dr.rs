@@ -183,15 +183,17 @@ pub unsafe fn step(s: &mut Dr, sys: &SyscallTable, out: &mut super::Outbox) {
             s.last_wal_archive_ms = now;
             s.state = STATE_WAL_ARCHIVING;
         }
-
-        // Metrics
-        if (now / 1000).is_multiple_of(10) {
-            let mut m = [0u8; 16];
-            m[0..4].copy_from_slice(&s.checkpoints_shipped.to_le_bytes());
-            m[4..8].copy_from_slice(&s.archives_shipped.to_le_bytes());
-            m[8..12].copy_from_slice(&s.promotions.to_le_bytes());
-            m[12] = s.state;
-            out.metrics.push(wire::MSG_METRICS, &m);
-        }
     }
+}
+
+/// What this component reports on the telemetry ring. The manifest lists
+/// these names, in this order.
+pub fn samples(s: &Dr) -> [super::ring_metrics::Sample; 4] {
+    use super::ring_metrics;
+    [
+        ring_metrics::gauge("dr_state", i64::from(s.state)),
+        ring_metrics::counter("checkpoints_shipped", i64::from(s.checkpoints_shipped)),
+        ring_metrics::counter("archives_shipped", i64::from(s.archives_shipped)),
+        ring_metrics::counter("promotions", i64::from(s.promotions)),
+    ]
 }

@@ -220,12 +220,7 @@ impl OfflineQueue {
         if out.len() < len {
             return None;
         }
-        let mut c = e.first_chunk;
-        for part in out[..len].chunks_mut(OFFLINE_CHUNK) {
-            let i = usize::from(c) - 1;
-            part.copy_from_slice(&self.arena[i][..part.len()]);
-            c = self.chunk_next[i];
-        }
+        self.copy(e, &mut out[..len]);
         Some(len)
     }
 
@@ -268,6 +263,57 @@ impl OfflineQueue {
             .filter(|e| e.active)
             .map(|e| e.sequence)
             .min()
+    }
+
+    /// The envelopes of `owner` in the order they were queued, across every
+    /// session: the first after sequence `after`, copied into `out`. Its
+    /// session, length, sequence and expiry; `None` when no more follow.
+    /// `owner` is told each envelope's first bytes.
+    pub fn next_owned(
+        &self,
+        after: u64,
+        owner: impl Fn(&[u8]) -> bool,
+        out: &mut [u8],
+    ) -> Option<(u32, usize, u64, u64)> {
+        let e = self
+            .entries
+            .iter()
+            .filter(|e| e.active && e.sequence > after && owner(self.lead(e)))
+            .min_by_key(|e| e.sequence)?;
+        let len = usize::from(e.len);
+        self.copy(e, out.get_mut(..len)?);
+        Some((e.session, len, e.sequence, e.expiry_ms))
+    }
+
+    /// Drop every envelope of `owner`; how many went.
+    pub fn release_owned(&mut self, owner: impl Fn(&[u8]) -> bool) -> u32 {
+        let mut n = 0;
+        for k in 0..OFFLINE_ENTRIES {
+            let e = &self.entries[k];
+            if e.active && owner(self.lead(e)) {
+                self.remove((k + 1) as QLink);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// An envelope's first chunk.
+    fn lead(&self, e: &Entry) -> &[u8] {
+        let n = usize::from(e.len).min(OFFLINE_CHUNK);
+        &self.arena[usize::from(e.first_chunk) - 1][..n]
+    }
+
+    /// Copy `e`'s envelope into `out`, which is its length.
+    fn copy(&self, e: &Entry, out: &mut [u8]) {
+        let mut c = e.first_chunk;
+        for part in out.chunks_mut(OFFLINE_CHUNK) {
+            let i = usize::from(c) - 1;
+            for (d, b) in part.iter_mut().zip(&self.arena[i]) {
+                *d = *b;
+            }
+            c = self.chunk_next[i];
+        }
     }
 
     /// Drop everything.

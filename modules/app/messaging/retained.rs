@@ -39,8 +39,8 @@ const _: () =
     assert!(MAX_RETAINED_TOPIC == hold::PATTERN_MAX && hold::READ_DONE == wire::RETAINED_READ_DONE);
 
 /// Scratch buffer cap, sized to hold the largest response envelope this
-/// component emits: 23-byte header + topic + payload.
-const SCRATCH_BUF: usize = 23 + MAX_RETAINED_TOPIC + MAX_RETAINED_PAYLOAD;
+/// component emits: 23-byte header + topic + payload + partition.
+const SCRATCH_BUF: usize = 24 + MAX_RETAINED_TOPIC + MAX_RETAINED_PAYLOAD;
 
 /// Writes admitted per step. Matches the standalone drain bound.
 pub const WRITE_BUDGET: u8 = 8;
@@ -58,6 +58,8 @@ struct RetainedEntry {
     payload: [u8; MAX_RETAINED_PAYLOAD],
     updated_at_ms: u64,
     active: u8,
+    /// The raft partition that carried it, plus one (0 = not said).
+    part: u8,
 }
 
 impl RetainedEntry {
@@ -71,6 +73,7 @@ impl RetainedEntry {
             payload: [0; MAX_RETAINED_PAYLOAD],
             updated_at_ms: 0,
             active: 0,
+            part: 0,
         }
     }
 }
@@ -83,6 +86,8 @@ pub struct Retained {
     writes: u32,
     reads: u32,
     hits: u32,
+    /// Retained messages not kept: too long, or no entry free.
+    refused: u32,
     /// Response scratch.
     buf: [u8; SCRATCH_BUF],
 }
@@ -92,16 +97,48 @@ pub fn init(r: &mut Retained) {
     r.writes = 0;
     r.reads = 0;
     r.hits = 0;
+    r.refused = 0;
     for i in 0..MAX_RETAINED {
         r.entries[i] = RetainedEntry::zero();
     }
 }
 
-/// MSG_APPLY_RESET_FANOUT: drop every retained entry.
-pub fn on_reset(r: &mut Retained) {
-    for i in 0..MAX_RETAINED {
-        r.entries[i] = RetainedEntry::zero();
+/// Drop every entry of `part`: an image of that partition is going in.
+pub fn image_begin(r: &mut Retained, part: u8) {
+    for e in r.entries.iter_mut() {
+        if e.active == 1 && e.part == part {
+            *e = RetainedEntry::zero();
+        }
     }
+}
+
+/// The next retained message of `part` from entry `*at` on, into `out` as a
+/// MSG_RETAINED_WRITE body without its partition; its length, or `None`
+/// when there are no more. `*at` is left past it.
+pub fn image_next(r: &Retained, part: u8, at: &mut usize, out: &mut [u8]) -> Option<usize> {
+    while let Some(e) = r.entries.get(*at) {
+        *at += 1;
+        if e.active == 0 || e.part != part {
+            continue;
+        }
+        let topic = e.topic.get(..usize::from(e.topic_len))?;
+        let payload = e.payload.get(..e.payload_len as usize)?;
+        let total = 18 + topic.len() + payload.len();
+        let out = out.get_mut(..total)?;
+        let parts: [&[u8]; 6] = [
+            &e.tenant.to_le_bytes(),
+            &e.topic_hash.to_le_bytes(),
+            &e.topic_len.to_le_bytes(),
+            topic,
+            &e.payload_len.to_le_bytes(),
+            payload,
+        ];
+        for (d, b) in out.iter_mut().zip(parts.into_iter().flatten()) {
+            *d = *b;
+        }
+        return Some(total);
+    }
+    None
 }
 
 /// Release every retained entry whose shard is no longer this node's,
@@ -139,12 +176,15 @@ pub fn release_foreign(r: &mut Retained, is_local: impl Fn(u32) -> bool) -> u32 
 }
 
 /// MSG_RETAINED_WRITE: `[tenant:u32 LE][topic_hash:u64 LE]`
-/// `[topic_len:u16 LE][topic_bytes][payload_len:u32 LE][payload_bytes]`.
-pub fn on_write(r: &mut Retained, payload: &[u8], now: u64) {
+/// `[topic_len:u16 LE][topic_bytes][payload_len:u32 LE][payload_bytes]`
+/// `[from:u8]`, `from` the raft partition that carried it, plus one.
+/// `true` when the message could not be kept: longer than an entry, or a new
+/// topic with every entry taken.
+pub fn on_write(r: &mut Retained, payload: &[u8], now: u64) -> bool {
     let plen = payload.len();
     // tenant(4) + topic_hash(8) + topic_len(2) + payload_len(4)
     if plen < 18 {
-        return;
+        return false;
     }
 
     let tenant = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
@@ -159,8 +199,8 @@ pub fn on_write(r: &mut Retained, payload: &[u8], now: u64) {
         payload[11],
     ]);
     let topic_len = u16::from_le_bytes([payload[12], payload[13]]) as usize;
-    if 14 + topic_len + 4 > plen || topic_len > MAX_RETAINED_TOPIC {
-        return;
+    if 14 + topic_len + 4 > plen {
+        return false;
     }
     let payload_len_off = 14 + topic_len;
     let payload_len = u32::from_le_bytes([
@@ -169,51 +209,34 @@ pub fn on_write(r: &mut Retained, payload: &[u8], now: u64) {
         payload[payload_len_off + 2],
         payload[payload_len_off + 3],
     ]) as usize;
-    if payload_len > MAX_RETAINED_PAYLOAD {
-        return;
-    }
     let payload_off = payload_len_off + 4;
     if payload_off + payload_len > plen {
-        return;
+        return false;
     }
+    let held = r
+        .entries
+        .iter()
+        .position(|e| e.active == 1 && e.tenant == tenant && e.topic_hash == topic_hash);
 
-    // Empty payload on `retain=1` clears the retained entry per
-    // MQTT 3.1.1 §3.3.1.3.
-    if payload_len == 0 {
-        for i in 0..MAX_RETAINED {
-            if r.entries[i].active == 1
-                && r.entries[i].tenant == tenant
-                && r.entries[i].topic_hash == topic_hash
-            {
-                r.entries[i] = RetainedEntry::zero();
-                break;
-            }
+    // An empty payload clears the topic's retained message (MQTT 3.1.1
+    // §3.3.1.3). So does one that cannot be kept: what the topic held is
+    // no longer its last message, and a new subscriber is better told
+    // nothing than that.
+    let fits = topic_len <= MAX_RETAINED_TOPIC && payload_len <= MAX_RETAINED_PAYLOAD;
+    if payload_len == 0 || !fits {
+        if let Some(i) = held {
+            r.entries[i] = RetainedEntry::zero();
         }
-        r.writes = r.writes.wrapping_add(1);
-        return;
-    }
-
-    // Upsert.
-    let mut slot: Option<usize> = None;
-    for i in 0..MAX_RETAINED {
-        if r.entries[i].active == 1
-            && r.entries[i].tenant == tenant
-            && r.entries[i].topic_hash == topic_hash
-        {
-            slot = Some(i);
-            break;
+        if fits {
+            r.writes = r.writes.wrapping_add(1);
+        } else {
+            r.refused = r.refused.wrapping_add(1);
         }
+        return !fits;
     }
-    if slot.is_none() {
-        for i in 0..MAX_RETAINED {
-            if r.entries[i].active == 0 {
-                slot = Some(i);
-                break;
-            }
-        }
-    }
-    let Some(i) = slot else {
-        return;
+    let Some(i) = held.or_else(|| r.entries.iter().position(|e| e.active == 0)) else {
+        r.refused = r.refused.wrapping_add(1);
+        return true;
     };
 
     r.entries[i].tenant = tenant;
@@ -235,8 +258,10 @@ pub fn on_write(r: &mut Retained, payload: &[u8], now: u64) {
         );
     }
     r.entries[i].updated_at_ms = now;
+    r.entries[i].part = payload.get(payload_off + payload_len).copied().unwrap_or(0);
     r.entries[i].active = 1;
     r.writes = r.writes.wrapping_add(1);
+    false
 }
 
 /// MSG_RETAINED_READ request: `[tenant:u32 LE][session_slot:u32 LE]`
@@ -284,7 +309,8 @@ pub fn on_read(r: &mut Retained, payload: &[u8]) -> hold::Owed {
 /// Answer the read `c` from entry `c.next` on, one MSG_RETAINED_READ per
 /// matching entry:
 /// `[tenant:u32 LE][topic_hash:u64 LE][session_slot:u32 LE][sub_qos:u8]`
-/// `[topic_len:u16 LE][topic_bytes][payload_len:u32 LE][payload_bytes]`.
+/// `[topic_len:u16 LE][topic_bytes][payload_len:u32 LE][payload_bytes]`
+/// `[from:u8]`.
 /// The echoed `(session_slot, sub_qos)` lets the consumer attribute the
 /// delivery without a separate in-flight lookup table. `Some(next)` once
 /// `c.left` is spent (the entry to resume from) or every entry has been
@@ -322,7 +348,7 @@ pub unsafe fn read_from(
         let topic_hash = r.entries[i].topic_hash;
         let topic_len = entry_topic_len;
         let payload_len = r.entries[i].payload_len as usize;
-        let total = 17 + 2 + topic_len + 4 + payload_len;
+        let total = 17 + 2 + topic_len + 4 + payload_len + 1;
         if total > r.buf.len() {
             i += 1;
             continue;
@@ -352,6 +378,7 @@ pub unsafe fn read_from(
                 payload_len,
             );
         }
+        r.buf[total - 1] = r.entries[i].part;
 
         // SAFETY: caller guarantees `sys` is live.
         let written = unsafe {
@@ -379,18 +406,16 @@ pub unsafe fn read_from(
     Some(hold::READ_DONE)
 }
 
-/// Fill the component's metric payload. Returns the byte count.
-pub fn metrics(r: &Retained, m: &mut [u8; super::METRIC_BYTES]) -> usize {
-    m[0..4].copy_from_slice(&r.writes.to_le_bytes());
-    m[4..8].copy_from_slice(&r.reads.to_le_bytes());
-    m[8..12].copy_from_slice(&r.hits.to_le_bytes());
-    let mut active = 0u32;
-    for i in 0..MAX_RETAINED {
-        if r.entries[i].active == 1 {
-            active += 1;
-        }
-    }
-    m[12..16].copy_from_slice(&active.to_le_bytes());
-    m[16..24].copy_from_slice(&0u64.to_le_bytes());
-    24
+/// What this component reports on the telemetry ring. The manifest lists
+/// these names, in this order.
+pub fn samples(r: &Retained) -> [super::ring_metrics::Sample; 5] {
+    use super::ring_metrics;
+    let live = r.entries.iter().filter(|e| e.active == 1).count() as u32;
+    [
+        ring_metrics::counter("retained_writes", i64::from(r.writes)),
+        ring_metrics::counter("retained_reads", i64::from(r.reads)),
+        ring_metrics::counter("retained_hits", i64::from(r.hits)),
+        ring_metrics::gauge("retained_live", i64::from(live)),
+        ring_metrics::counter("retained_refused", i64::from(r.refused)),
+    ]
 }

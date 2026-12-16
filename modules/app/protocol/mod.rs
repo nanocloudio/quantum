@@ -29,7 +29,7 @@
 //!   - `full` (default) — every codec; ALPN/first-byte classification
 //!     picks between them per connection.
 //!   - `mqtt` / `kafka` / `amqp` — a single codec. The router still
-//!     classifies (so a mismatched client is dropped rather than
+//!     classifies (so a mismatched client is closed rather than
 //!     misparsed), but the other codecs are compiled out along with
 //!     their state and their share of the module arena.
 //!
@@ -44,14 +44,13 @@
 //!   1. `router::route` — classify the record's connection. The verdict
 //!      is the protocol that owns it; MSG_CONN_CLOSED returns the
 //!      protocol the connection had been pinned to so the close reaches
-//!      that codec, and PROTO_UNKNOWN means "not yet decidable", which
-//!      drops the record exactly as the standalone router did.
+//!      that codec. A connection that speaks nothing this variant carries
+//!      is closed.
 //!   2. Hand the record to the owning codec's `on_frame`.
 //!   3. One drain of the shared `responses_in` bus — each record is
 //!      dispatched to its codec on the session proto tag, and encoded
 //!      onto `frames_out`.
-//!   4. Metrics emission, one component-tagged frame per component,
-//!      once per [`METRICS_INTERVAL_MS`].
+//!   4. Metrics on the kernel's telemetry ring, while something reads it.
 //!
 //! Step effects are reported per component at their original sites; the
 //! module step itself always returns 0.
@@ -65,6 +64,8 @@ use fluxor_abi as abi;
 
 use fluxor_rt::*;
 
+#[path = "../../../target/fluxor/clustor-common/ring_metrics.rs"]
+pub mod ring_metrics;
 #[path = "../../common/wire.rs"]
 pub mod wire;
 
@@ -246,21 +247,16 @@ const SESSION_PROTO_KAFKA: u8 = 1;
 #[cfg(feature = "amqp")]
 const SESSION_PROTO_AMQP: u8 = 2;
 
-/// Component identity stamped into the metric envelope's `metric_id`
-/// field so governance's telemetry keys per component rather than by payload
-/// hash (standards `fluxor-modules.md` §8 rule 8).
-const METRIC_ID_ROUTER: u8 = 0x21;
+/// First position of each component's readings in the manifest's `metrics`
+/// list.
+const RING_ROUTER: usize = 0;
+const RING_ANCHOR: usize = 5;
 #[cfg(feature = "mqtt")]
-const METRIC_ID_MQTT: u8 = 0x22;
+const RING_MQTT: usize = 11;
 #[cfg(feature = "kafka")]
-const METRIC_ID_KAFKA: u8 = 0x23;
+const RING_KAFKA: usize = 17;
 #[cfg(feature = "amqp")]
-const METRIC_ID_AMQP: u8 = 0x24;
-const METRIC_ID_ANCHOR: u8 = 0x25;
-
-/// Telemetry cadence, matched to governance's telemetry rollup interval so
-/// each component contributes exactly one sample per rollup window.
-const METRICS_INTERVAL_MS: u64 = 10_000;
+const RING_AMQP: usize = 23;
 
 #[repr(C)]
 struct ModuleState {
@@ -268,8 +264,7 @@ struct ModuleState {
     in_raw: i32,
     in_responses: i32,
     out_frames: i32,
-    out_metrics: i32,
-    last_metrics_ms: u64,
+    ring: ring_metrics::RingClock,
 
     /// This broker as Metadata advertises it, and each peer the same
     /// way: one `host[:port]` each, parsed at construction and handed to
@@ -430,7 +425,7 @@ pub unsafe extern "C" fn module_new(
         let sys = &*(syscalls as *const SyscallTable);
         s.syscalls = sys;
         s.in_raw = in_chan;
-        s.last_metrics_ms = 0;
+        s.ring = ring_metrics::RingClock::new();
         s.advertised = Authority::empty();
         s.peers = [Authority::empty(), Authority::empty(), Authority::empty()];
 
@@ -440,7 +435,6 @@ pub unsafe extern "C" fn module_new(
         // exactly as it did across the separate edges.
         let out_frames = dev_channel_port(sys, 1, 1);
         s.out_frames = out_frames;
-        s.out_metrics = dev_channel_port(sys, 1, 2);
         s.in_responses = dev_channel_port(sys, 0, 1);
         s.resp_held_len = 0;
         s.hb_raw = 0;
@@ -462,11 +456,11 @@ pub unsafe extern "C" fn module_new(
         s.anchor.ctrl_in[0] = dev_channel_port(sys, 0, 3);
         s.anchor.ctrl_in[1] = dev_channel_port(sys, 0, 4);
         s.anchor.resp_in[1] = dev_channel_port(sys, 0, 5);
-        s.anchor.ctrl_out[0] = dev_channel_port(sys, 1, 3);
-        s.anchor.ctrl_out[1] = dev_channel_port(sys, 1, 4);
-        s.anchor.prop_out[1] = dev_channel_port(sys, 1, 5);
+        s.anchor.ctrl_out[0] = dev_channel_port(sys, 1, 2);
+        s.anchor.ctrl_out[1] = dev_channel_port(sys, 1, 3);
+        s.anchor.prop_out[1] = dev_channel_port(sys, 1, 4);
         s.anchor.dir_in = dev_channel_port(sys, 0, 6);
-        s.anchor.dir_out = dev_channel_port(sys, 1, 6);
+        s.anchor.dir_out = dev_channel_port(sys, 1, 5);
         s.resp_held_w = 0;
         s.resp_held_coord = false;
         let anchor_ptr: *mut anchor::Anchor = &mut s.anchor;
@@ -507,33 +501,6 @@ pub unsafe extern "C" fn module_new(
 
         dev_log(sys, 3, b"[prot] init".as_ptr(), 11);
         0
-    }
-}
-
-/// Emit one component's metrics under the dimensional envelope
-/// `[dim_flag=1][tenant:u32][protocol:u8][prg:u16][metric_id][payload]`.
-///
-/// # Safety
-///
-/// `sys` must point at a live kernel syscall table.
-unsafe fn emit_metrics(sys: &SyscallTable, chan: i32, metric_id: u8, payload: &[u8]) {
-    if chan < 0 {
-        return;
-    }
-    let mut env = [0u8; 9 + 24];
-    env[0] = 1; // dimensional
-    env[8] = metric_id;
-    let total = 9 + payload.len();
-    if total > env.len() {
-        return;
-    }
-    env[9..total].copy_from_slice(payload);
-    // SAFETY: caller guarantees `sys` is live.
-    unsafe {
-        let poll = (sys.channel_poll)(chan, 0x02);
-        if poll > 0 && (poll as u32 & 0x02) != 0 {
-            wire::channel_write_msg(sys, chan, wire::MSG_METRICS, &env[..total]);
-        }
     }
 }
 
@@ -611,8 +578,19 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     }
                     #[cfg(feature = "amqp")]
                     PROTO_AMQP => amqp::on_frame(&mut s.amqp, sys, mtype, &s.buf[..n]),
-                    // PROTO_UNKNOWN (needs more bytes), PROTO_UNSUPPORTED,
-                    // or a protocol this variant does not carry.
+                    // Nothing to route (an empty record).
+                    router::PROTO_UNKNOWN => {}
+                    // It speaks nothing this variant carries. A close the
+                    // edge refuses is asked again by its next record.
+                    _ if mtype != wire::MSG_CONN_CLOSED => {
+                        let id = conn_id.to_le_bytes();
+                        wire::channel_write_msg(
+                            sys,
+                            s.out_frames,
+                            wire::MSG_CONN_CLOSE_REQUEST,
+                            &id,
+                        );
+                    }
                     _ => {}
                 }
             }
@@ -745,29 +723,19 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             s.hb_resp = 0;
         }
 
-        // ── 4: component-tagged telemetry ────────────────────────────
-        if now.wrapping_sub(s.last_metrics_ms) >= METRICS_INTERVAL_MS {
-            s.last_metrics_ms = now;
-            let mut m = [0u8; 24];
-            let n = router::metrics(&s.router, &mut m);
-            emit_metrics(sys, s.out_metrics, METRIC_ID_ROUTER, &m[..n]);
-            let n = anchor::metrics(&s.anchor, &mut m);
-            emit_metrics(sys, s.out_metrics, METRIC_ID_ANCHOR, &m[..n]);
+        // ── 4: telemetry ring ────────────────────────────────────────
+        // A codec left out of the build leaves its positions silent; the
+        // others keep theirs.
+        if let Some(report) = s.ring.due(sys, now, 1) {
+            let node = ring_metrics::NODE;
+            report.run(sys, RING_ROUTER, node, &router::samples(&s.router));
+            report.run(sys, RING_ANCHOR, node, &anchor::samples(&s.anchor));
             #[cfg(feature = "mqtt")]
-            {
-                let n = mqtt::metrics(&s.mqtt, &mut m);
-                emit_metrics(sys, s.out_metrics, METRIC_ID_MQTT, &m[..n]);
-            }
+            report.run(sys, RING_MQTT, node, &mqtt::samples(&s.mqtt));
             #[cfg(feature = "kafka")]
-            {
-                let n = kafka::metrics(&s.kafka, &mut m);
-                emit_metrics(sys, s.out_metrics, METRIC_ID_KAFKA, &m[..n]);
-            }
+            report.run(sys, RING_KAFKA, node, &kafka::samples(&s.kafka));
             #[cfg(feature = "amqp")]
-            {
-                let n = amqp::metrics(&s.amqp, &mut m);
-                emit_metrics(sys, s.out_metrics, METRIC_ID_AMQP, &m[..n]);
-            }
+            report.run(sys, RING_AMQP, node, &amqp::samples(&s.amqp));
         }
 
         // Returning Burst re-runs the domain's exec rotation within the same

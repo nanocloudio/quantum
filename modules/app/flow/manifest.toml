@@ -76,24 +76,27 @@ name = "status"
 direction = "output"
 content_type = "OctetStream"
 
-# Component-tagged samples under the dimensional metric envelope
-# `[dim_flag=1][tenant:u32][protocol:u8][prg:u16][metric_id][payload]`,
-# where metric_id is 0x11=ack, 0x12=backpressure, 0x13=prefetch, so the
-# aggregator keys per component instead of by payload hash (§8 rule 8).
-# One frame per component per 10s rollup window.
-[[ports]]
-name = "metrics"
-direction = "output"
-content_type = "OctetStream"
-
 [observability]
-# Per component: ack (acks_emitted, redelivers, abandoned, inflight,
-# superseded, term_unknown),
-# backpressure (rejections, signals_emitted, entry_credits,
-# byte_credits), prefetch (credit_updates, consumers_active).
+# On the kernel telemetry ring: an id is a position in this list, which is
+# each component's `samples()` in turn. `tests/harness/tests/ring_manifest.rs`
+# holds the two to each other.
 metrics = [
-    "acks_emitted", "redelivers", "abandoned", "inflight",
-    "superseded", "term_unknown",
-    "rejections", "signals_emitted", "entry_credits", "byte_credits",
-    "credit_updates", "consumers_active",
+    # ack
+    "acks_emitted",
+    "redelivers",
+    "abandoned",
+    "inflight",
+    "registers_refused",
+    "full_stalls",
+    "emit_retries",
+    "superseded",
+    "term_unknown",
+    # backpressure
+    "rejections",
+    "signals_emitted",
+    "entry_credits",
+    "byte_credits",
+    # prefetch
+    "credit_updates",
+    "consumers_active",
 ]

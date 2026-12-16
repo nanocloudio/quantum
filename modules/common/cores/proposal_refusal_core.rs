@@ -43,9 +43,11 @@ pub fn decode_refused(payload: &[u8]) -> Option<Refusal> {
 /// Clustor's `CLIENT_REJECT_*` status codes, as a refusal carries them.
 pub const REFUSED_THROTTLED: u8 = 0x01;
 pub const REFUSED_NOT_LEADER: u8 = 0x02;
+pub const REFUSED_STALE_EPOCH: u8 = 0x03;
 pub const REFUSED_FALLBACK: u8 = 0x04;
 pub const REFUSED_TOO_LARGE: u8 = 0x06;
 pub const REFUSED_OUTCOME_UNKNOWN: u8 = 0x07;
+pub const REFUSED_NO_SPACE: u8 = 0x08;
 
 /// MQTT 5 reason codes a refused publish disconnects with.
 pub const MQTT_REASON_SERVER_BUSY: u8 = 0x89;
@@ -56,6 +58,7 @@ pub const MQTT_REASON_QUOTA_EXCEEDED: u8 = 0x97;
 pub const KERR_NOT_LEADER_OR_FOLLOWER: i16 = 6;
 pub const KERR_REQUEST_TIMED_OUT: i16 = 7;
 pub const KERR_MESSAGE_TOO_LARGE: i16 = 10;
+pub const KERR_STORAGE_ERROR: i16 = 56;
 
 /// The DISCONNECT reason for an MQTT PUBLISH or PUBREL whose proposal was
 /// refused. MQTT has no negative acknowledgement that keeps a packet id for
@@ -63,26 +66,29 @@ pub const KERR_MESSAGE_TOO_LARGE: i16 = 10;
 /// so the connection is closed — sent as DISCONNECT to an MQTT 5 client,
 /// closed for an MQTT 3.1.1 one — and the client resends its unacknowledged
 /// packets on reconnect, as both versions require. The reason says why:
-/// backpressure is a quota, an oversize entry is too large, and anything
-/// else (no leader, frozen, outcome unknown) is the server being busy.
+/// backpressure and a full disk are a quota, an oversize entry is too large,
+/// and anything else (no leader, frozen, outcome unknown) is the server
+/// being busy.
 pub fn mqtt_disconnect_reason(status: u8) -> u8 {
     match status {
-        REFUSED_THROTTLED => MQTT_REASON_QUOTA_EXCEEDED,
+        REFUSED_THROTTLED | REFUSED_NO_SPACE => MQTT_REASON_QUOTA_EXCEEDED,
         REFUSED_TOO_LARGE => MQTT_REASON_PACKET_TOO_LARGE,
         _ => MQTT_REASON_SERVER_BUSY,
     }
 }
 
 /// The per-partition error for a Kafka Produce partition whose proposal was
-/// refused: no leader is `NOT_LEADER_OR_FOLLOWER` (the producer refreshes
-/// metadata and retries), an oversize entry `MESSAGE_TOO_LARGE` (it splits
-/// the batch), and backpressure, a frozen leader or an unknown outcome
+/// refused: no leader, or one that has moved on, is
+/// `NOT_LEADER_OR_FOLLOWER` (the producer refreshes metadata and retries), an
+/// oversize entry `MESSAGE_TOO_LARGE` (it splits the batch), a full disk
+/// `KAFKA_STORAGE_ERROR` (it retries), and backpressure, a frozen leader or an unknown outcome
 /// `REQUEST_TIMED_OUT` — Kafka's own "may or may not have been written",
 /// which an idempotent producer retries exactly.
 pub fn kafka_produce_error(status: u8) -> i16 {
     match status {
-        REFUSED_NOT_LEADER => KERR_NOT_LEADER_OR_FOLLOWER,
+        REFUSED_NOT_LEADER | REFUSED_STALE_EPOCH => KERR_NOT_LEADER_OR_FOLLOWER,
         REFUSED_TOO_LARGE => KERR_MESSAGE_TOO_LARGE,
+        REFUSED_NO_SPACE => KERR_STORAGE_ERROR,
         _ => KERR_REQUEST_TIMED_OUT,
     }
 }

@@ -204,3 +204,19 @@ pub unsafe fn on_event(s: &mut Audit, sys: &SyscallTable, payload: &[u8], now: u
         }
     }
 }
+
+/// What this component reports on the telemetry ring. The manifest lists
+/// these names, in this order.
+pub fn samples(s: &Audit) -> [super::ring_metrics::Sample; 8] {
+    use super::ring_metrics;
+    [
+        ring_metrics::counter("events_logged", i64::from(s.events_logged)),
+        ring_metrics::counter("audit_connect", i64::from(s.connect_count)),
+        ring_metrics::counter("audit_disconnect", i64::from(s.disconnect_count)),
+        ring_metrics::counter("audit_auth_fail", i64::from(s.auth_fail_count)),
+        ring_metrics::counter("audit_acl_deny", i64::from(s.acl_deny_count)),
+        ring_metrics::counter("audit_throttle", i64::from(s.throttle_count)),
+        ring_metrics::counter("audit_dr", i64::from(s.dr_count)),
+        ring_metrics::counter("audit_admin", i64::from(s.admin_count)),
+    ]
+}

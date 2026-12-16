@@ -104,6 +104,8 @@ modules:
     variant: mqtt
   - name: session_processor
     variant: mqtt
+    params:
+      self_id: 0
   - name: flow
   - name: topic_engine
   - name: messaging
@@ -129,9 +131,9 @@ wiring:
 
   # Proposals through the partition router to Raft (untagged and tagged).
   - { from: session_processor.proposals, to: partition_router.proposals }
-  - { from: partition_router.proposals_p0, to: consensus.proposals_partitioned }
+  - { from: partition_router.proposals_p0, to: consensus.proposals_partitioned, buffer_bytes: 65536 }
   - { from: session_processor.proposals_tagged, to: partition_router.proposals_tagged }
-  - { from: partition_router.proposals_tagged_p0, to: consensus.proposals_partitioned_tagged }
+  - { from: partition_router.proposals_tagged_p0, to: consensus.proposals_partitioned_tagged, buffer_bytes: 65536 }
   - { from: consensus.proposal_assigned, to: session_processor.assigned_in }
   - { from: peer_router.peer_rx, to: consensus.ack, buffer_bytes: 65536 }
   - { from: consensus.net_out, to: peer_router.peer_tx, buffer_bytes: 65536 }
@@ -143,6 +145,13 @@ wiring:
   - { from: consensus.entry_request, to: durability.entry_request, buffer_bytes: 8192 }
   - { from: durability.entry_reply, to: consensus.entry_reply, buffer_bytes: 8192 }
   - { from: session_processor.retention_floor, to: durability.retention_floor }
+  # The broker's state for the log's snapshots. The log is trimmed because
+  # `installed_local` is wired; without the three edges before it, that
+  # would lose the state at a restart.
+  - { from: durability.app_snapshot_ctl, to: session_processor.snapshot_ctl }
+  - { from: session_processor.snapshot_export, to: durability.app_snapshot_body }
+  - { from: session_processor.retention_floor, to: durability.app_install_ack }
+  - { from: durability.installed_local, to: consensus.snapshot_installed }
   - { from: durability.replay_complete, to: consensus.wal_replay_complete, rate: transaction }
   - { from: durability.flushed, to: consensus.wal_flushed }
   - { from: consensus.cross_durability_ack, to: durability.ack }

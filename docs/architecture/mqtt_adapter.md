@@ -22,8 +22,24 @@ rule:
 | `clean_start=false` | Reuse the stored session record if `session_generation` matches; resume inflight QoS 1/2 packets and drain the offline queue. |
 | Same `client_id`, different connection | Fenced takeover: increment `session_generation`, drop the prior connection, begin a fresh apply context for the new connection. |
 
-The keep-alive deadline is the client-proposed value × 1.5. A missing
-PINGREQ within that window triggers DISCONNECT and Will processing.
+The keep-alive deadline is the client-proposed value × 1.5. A client
+silent for longer is disconnected (MQTT 5: reason 0x8D) and its Will
+processed.
+
+The CONNACK is sent when the CONNECT commits
+([apply_path.md](apply_path.md#answers-to-connect-subscribe-and-unsubscribe)).
+A client may send more without waiting for it: the codec keeps those
+packets, up to 16 KiB, and decodes them once the CONNACK is written.
+
+The broker ends a connection that breaks the protocol: a first packet that
+is not CONNECT, a second CONNECT, a malformed packet, a PUBLISH to a name
+with a wildcard, a packet over 8 KiB. An MQTT 5 client is sent DISCONNECT
+with the reason first. A CONNECT is refused with a CONNACK where its version
+has a code for the reason, and by closing where it has none.
+
+A client that brings no client id is given one. MQTT 5 clients are told it
+(Assigned Client Identifier), except under
+[anchor continuity](anchor_continuity.md).
 
 ## Authentication and authorisation
 
@@ -68,7 +84,9 @@ session delivers it (see [partitioning.md](partitioning.md)).
 
 `$share/<group>/<topic-filter>` groups distribute each delivery to
 one member by a stable seeded hash modulo group size, so the
-distribution is deterministic for a fixed member set. Ordering is
+distribution is deterministic for a fixed member set. The group is the
+name and the filter together: one name over two filters is two groups,
+each with its own copy of a message. Ordering is
 preserved within a PRG; cross-PRG ordering is not guaranteed (see
 [partitioning.md](partitioning.md) Routing guarantees).
 
@@ -92,9 +110,10 @@ compaction can advance.
 
 CONNECT may include a Will message:
 
-- Will is published when the session terminates without a clean
-  DISCONNECT (network failure, keep-alive timeout, broker-initiated
-  drain).
+- Will is published when the connection ends without a normal DISCONNECT:
+  its socket closes, its keep-alive runs out, another connection takes the
+  session, or an MQTT 5 client disconnects with reason 0x04.
+- A CONNECT whose Will is too large to keep is refused (0x95).
 - MQTT 5 `Will Delay Interval` defers publication; if the client
   reconnects within the delay, the Will is cancelled.
 - The Will payload is persisted with the session record so it
@@ -103,17 +122,22 @@ CONNECT may include a Will message:
 ## Retained messages
 
 Retained payloads live in `messaging`'s retained component, stored
-inline and rebuilt by WAL replay. New subscriptions receive the
+inline and rebuilt from the log and its snapshots. New subscriptions receive the
 current retained payload for matching topics immediately after
-SUBACK. Setting an empty payload with `retain=true` clears the
-retained record.
+SUBACK, with RETAIN set. Setting an empty payload with `retain=true`
+clears the retained record.
+
+A topic of up to 256 bytes and a payload of up to 1024 are retained. A
+longer message is delivered to current subscribers, clears what the topic
+held, and counts in `retained_refused`.
 
 ## MQTT 5 features
 
 | Feature | Status |
 |---|---|
 | Topic aliases | Implemented; the broker caps aliases at 16 per connection (`min(client topic_alias_maximum, 16)`, 0 for pre-5 clients). |
-| Subscription identifiers | Implemented. |
+| Subscription identifiers | Accepted and ignored: no delivery carries one. |
+| No Local, Retain As Published, Retain Handling | Accepted and ignored. |
 | User properties | Decoded by `protocol`'s mqtt component and carried through the publish proposal (V2 body) to subscribers, order intact. |
 | Receive Maximum | Implemented; caps concurrent unacked QoS 1+ deliveries per subscriber. |
 | Session expiry interval | Implemented; drives the session-expiry sweep. |

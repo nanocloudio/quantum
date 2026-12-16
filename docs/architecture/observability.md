@@ -1,56 +1,38 @@
 # Observability
 
-Quantum's observability surface: metrics, the diagnostic HTTP
-endpoints, and audit. Three modules produce the bulk of
-operator-visible output — `operations` (substrate metrics fan-in and
-the HTTP surface), `governance`'s telemetry component
-(high-cardinality application metrics), and `governance`'s audit
-component (chained compliance events).
-
-The metric model deliberately splits "fan-in count" from "dimensional
-aggregation". Substrate counters are low-cardinality and
-high-frequency; application metrics are high-cardinality and
-slower-changing; audit is structured tamper-evident logging with a
-different consumer entirely. These stay separate concerns with
-separate state and separate retention: `governance`'s telemetry and
-audit components each own their table and their own bound, and
-neither can reach into the other's.
+Quantum's observability surface: metrics on the kernel's telemetry
+ring, the diagnostic HTTP endpoints, and audit. Metrics are numbers
+that may be sampled and dropped; audit is structured tamper-evident
+logging that may not. They share no path and no retention.
 
 ## Metrics
 
-### Three sources
+Every module, Clustor's and Quantum's, writes its counters, gauges and
+histograms to the kernel's telemetry ring, and only while something
+reads it. Each module's `manifest.toml` declares them under
+`[observability]`; an instrument's id is its place in that list, and
+samples carry the numbers `(module, instrument)`, never a name.
 
-| Source | Cardinality | Surfaces on |
-|---|---|---|
-| Substrate modules (`consensus`, `durability`, `admission`) | Low: Raft state, WAL throughput, credit state | Fan into `operations.ingest` |
-| `governance`'s telemetry component | High: dimensional per-(tenant, protocol, PRG) rollups | Forwarded to `operations.ingest` |
-| `flow`'s backpressure component | Per-protocol signal counters and queue-depth gauges | Fan into the same aggregation |
+A graph sends the ring off the node with a `platform.debug` block:
 
-Metrics are identified numerically, not by name: each module's
-`manifest.toml` declares its instruments under `[observability]`,
-each composite component stamps its own metric identity so the
-aggregator can key per component, and samples carry a
-`(module, instrument)` id pair on the wire.
+```yaml
+platform:
+  net: {}
+  debug:
+    to: net
+    export_telemetry: udp
+    export_dst_ip: 2130706433     # 127.0.0.1, as a number
+    export_dst_port: 4317
+```
 
-The aggregator-then-export pattern keeps cardinality contained:
-`governance`'s telemetry component caps unique label combinations at
-100 000 (`cardinality_limit`) and aggregates the excess rather than
-growing without bound.
+`fluxor-collect` receives it, puts the names back from the graph's own
+table (`fluxor id-table <graph>`) and serves Prometheus text;
+`quantum-scrape` takes two readings of that as a baseline record.
 
-### Export name resolution
-
-Telemetry leaves the device id-interned: the export engine drains the
-telemetry ring and emits compact batches whose samples carry the
-numeric id pair — there is no on-device name table. The host
-collector resolves names from the build-time instrument table the
-config tool generates for the deployed graph (one
-`module_idx:instrument_id=name;` entry per declared instrument).
-
-A missing metric *name* at the collector therefore means the
-collector's table is stale for the deployed graph — regenerate it
-from the same config build — not that the device dropped anything.
-Missing *samples* are a different symptom entirely (emitter gating,
-ring overflow, or transport loss).
+A name missing at the collector means its table is of another build of
+the graph, not that the node dropped anything. Missing samples mean the
+ring overflowed, the network lost them, or the module has not yet
+emitted.
 
 ## Diagnostic HTTP endpoints
 
@@ -61,14 +43,13 @@ needs no admin/debug surface omits the wave module entirely:
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /readyz` | 200 when the cached readiness byte is set, 503 otherwise. |
-| `GET /why` | The cached explanation payload for non-ready states. |
-| `GET /metrics` | The cached metrics export. |
+| `GET /readyz` | 200 when the partitions this node hosts can serve, 503 otherwise. |
+| `GET /why` | Why not, as a fixed record. |
+| `GET /status` | A line of text per hosted partition. |
 | `POST /admin/<op>` | Role-gated admin commands; 202 means the command reached the admin component. |
 
-The readiness, why, and metrics payloads are caches fed over
-`operations`' input ports; a graph that does not wire those feeds
-serves empty bodies.
+All three answer from `consensus.partition_state`, wired to
+`operations.partition_state`. Without that edge a node is never ready.
 
 ## Audit
 
@@ -84,14 +65,13 @@ requirements.
 - Event sources: `operations` admin verdicts, `session_processor`
   lifecycle events, and `governance`'s tenants and dr components
   (over in-module seam rings rather than graph edges).
-- Audit events do not flow through the metrics pipeline. Metrics get
-  decimated and aggregated to manage cost; audit must be preserved
-  verbatim.
+- Audit events do not go through the telemetry ring, which may drop a
+  sample; audit must be preserved verbatim.
 
 ## Rate bounds
 
 Observability surfaces are a classic source of self-inflicted
-overload, so each is bounded: the telemetry component's cardinality
-cap, per-step drain budgets on every metrics input, and fixed-size
-event tables in the audit component. The bounds trade fidelity for
-safety under pathological conditions.
+overload, so each is bounded: the telemetry ring has a fixed size and
+is written on an interval, and the audit component's event table is
+fixed. The bounds trade fidelity for safety under pathological
+conditions.

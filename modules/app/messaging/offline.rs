@@ -71,9 +71,51 @@ pub fn init(o: &mut Offline) {
     o.q.init();
 }
 
-/// MSG_APPLY_RESET_FANOUT: drop every queued envelope. Snapshots repopulate.
-pub fn on_reset(o: &mut Offline) {
-    o.q.clear();
+/// Drop every delivery a publish of `part` is owed to: an image of that
+/// partition is going in, and holds those still owed.
+pub fn image_begin(o: &mut Offline, part: u8) -> u32 {
+    o.q.release_owned(|env| env.get(wire::DELIVERY_FROM) == Some(&part))
+}
+
+/// The next queued delivery of `part` queued after sequence `*after`, into
+/// `out` as `[session_slot:u32][ttl_ms:u64][env]`; its length, or `None`
+/// when there are no more. `*after` is left at it.
+pub fn image_next(
+    o: &Offline,
+    part: u8,
+    after: &mut u64,
+    now: u64,
+    out: &mut [u8],
+) -> Option<usize> {
+    let (head, body) = out.split_at_mut_checked(IMAGE_HDR)?;
+    let (session, len, sequence, expiry) = o.q.next_owned(
+        *after,
+        |env| env.get(wire::DELIVERY_FROM) == Some(&part),
+        body,
+    )?;
+    *after = sequence;
+    head[..4].copy_from_slice(&session.to_le_bytes());
+    head[4..].copy_from_slice(&expiry.saturating_sub(now).to_le_bytes());
+    Some(IMAGE_HDR + len)
+}
+
+/// Bytes before the envelope of a queued delivery in a snapshot record.
+pub const IMAGE_HDR: usize = 4 + 8;
+
+/// Queue a delivery from an image: `[session_slot:u32][ttl_ms:u64][env]`.
+pub fn image_restore(o: &mut Offline, body: &[u8], now: u64) {
+    let (Some(slot), Some(ttl), Some(env)) = (
+        body.first_chunk::<4>(),
+        body.get(4..).and_then(|b| b.first_chunk::<8>()),
+        body.get(IMAGE_HDR..),
+    ) else {
+        return;
+    };
+    let expiry = now.saturating_add(u64::from_le_bytes(*ttl).min(o.ttl_ms));
+    match o.q.push(u32::from_le_bytes(*slot), env, expiry) {
+        Ok(()) => o.enqueued = o.enqueued.wrapping_add(1),
+        Err(_) => o.rejected = o.rejected.wrapping_add(1),
+    }
 }
 
 /// Drop every queued delivery for `session_slot`, and report how many
@@ -192,12 +234,17 @@ pub fn step(o: &mut Offline, now: u64) {
     }
 }
 
-/// Fill the component's metric payload. Returns the byte count.
-pub fn metrics(o: &Offline, m: &mut [u8; super::METRIC_BYTES]) -> usize {
-    m[0..4].copy_from_slice(&o.enqueued.to_le_bytes());
-    m[4..8].copy_from_slice(&o.drained.to_le_bytes());
-    m[8..12].copy_from_slice(&o.expired.to_le_bytes());
-    m[12..20].copy_from_slice(&o.earliest_index.to_le_bytes());
-    m[20..24].copy_from_slice(&(o.q.live() as u32).to_le_bytes());
-    24
+/// How many readings [`samples`] returns.
+pub const METRICS: usize = 4;
+
+/// What this component reports on the telemetry ring. The manifest lists
+/// these names, in this order.
+pub fn samples(o: &Offline) -> [super::ring_metrics::Sample; METRICS] {
+    use super::ring_metrics;
+    [
+        ring_metrics::counter("offline_enqueued", i64::from(o.enqueued)),
+        ring_metrics::counter("offline_drained", i64::from(o.drained)),
+        ring_metrics::counter("offline_expired", i64::from(o.expired)),
+        ring_metrics::gauge("offline_live", i64::from(o.q.live() as u32)),
+    ]
 }

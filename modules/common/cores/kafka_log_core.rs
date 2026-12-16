@@ -633,6 +633,11 @@ impl OffsetIndex {
         true
     }
 
+    /// Anchor `i`, oldest first: `(offset, raft index, raft partition)`.
+    pub fn anchor(&self, i: usize) -> Option<(u64, u64, u16)> {
+        (i < self.len()).then(|| (self.offsets[i], self.indices[i], self.partitions[i]))
+    }
+
     /// The raft `(partition, index)` to start reading from to reach
     /// `offset`: the nearest anchor at or BELOW it.
     ///

@@ -45,6 +45,9 @@ pub struct PendingCorrelation {
     /// reclaims entries older than CORRELATION_TIMEOUT_MS so a slow leak
     /// can't exhaust the table and stall acks across ALL protocols.
     ts_ms: u64,
+    /// The connection a session operation's answer goes to
+    /// ([`allocate_for`]).
+    conn_id: u16,
 }
 
 impl PendingCorrelation {
@@ -56,6 +59,7 @@ impl PendingCorrelation {
             op: 0,
             active: 0,
             ts_ms: 0,
+            conn_id: 0,
         }
     }
 }
@@ -101,6 +105,8 @@ pub struct Correlate {
     stash_dedup_state: [u8; STASH_SLOTS],
     stash_durable: [u8; STASH_SLOTS],
     stash_env_len: [u16; STASH_SLOTS],
+    /// The raft partition each publish was committed on, plus one.
+    stash_from: [u8; STASH_SLOTS],
     stash_env: [[u8; MAX_STASH_ENV]; STASH_SLOTS],
     /// When each stash became ready — verdict and durability both in —
     /// in order (0: not yet), and the next to give: stashes are released
@@ -134,6 +140,13 @@ pub fn set_namespace(s: &mut Correlate, worker: u8) {
     s.namespace = u64::from(CID_NAMESPACE | (worker & 0x07)) << 56;
 }
 
+/// Start the counter at `seed`, a random number. The log carries a session
+/// operation's id, and one from before a restart — or another node's — must
+/// not read as an operation in flight here.
+pub fn seed(s: &mut Correlate, seed: u64) {
+    s.next_correlation_id = seed & CID_COUNTER_MASK;
+}
+
 /// The worker namespace byte correlation id `cid` was issued under.
 pub fn cid_namespace(cid: u64) -> u8 {
     (cid >> 56) as u8
@@ -155,6 +168,7 @@ pub fn stash_alloc(s: &mut Correlate, correlation_id: u64, dedup_key: &[u8]) -> 
             s.stash_dedup_state[i] = STASH_DEDUP_PENDING;
             s.stash_durable[i] = 0;
             s.stash_env_len[i] = 0;
+            s.stash_from[i] = 0;
             s.stash_ready[i] = 0;
             return Some(i);
         }
@@ -166,11 +180,17 @@ pub fn stash_by_correlation(s: &Correlate, cid: u64) -> Option<usize> {
     (0..STASH_SLOTS).find(|&i| s.stash_active[i] == 1 && s.stash_correlation[i] == cid)
 }
 
+/// The stash waiting for the verdict on `key`. A packet id used again may
+/// have its last message still stashed, judged and waiting to go out.
 pub fn stash_by_dedup_key(s: &Correlate, key: &[u8]) -> Option<usize> {
     if key.len() < 20 {
         return None;
     }
-    (0..STASH_SLOTS).find(|&i| s.stash_active[i] == 1 && s.stash_dedup_key[i][..] == key[..20])
+    (0..STASH_SLOTS).find(|&i| {
+        s.stash_active[i] == 1
+            && s.stash_dedup_state[i] == STASH_DEDUP_PENDING
+            && s.stash_dedup_key[i][..] == key[..20]
+    })
 }
 
 pub fn stash_release(s: &mut Correlate, slot: usize) {
@@ -252,6 +272,18 @@ pub fn stash_set_env(s: &mut Correlate, slot: usize, env: &[u8]) -> bool {
     true
 }
 
+/// Say which raft partition the stashed publish was committed on, plus one.
+pub fn stash_set_from(s: &mut Correlate, slot: usize, from: u8) {
+    if slot < STASH_SLOTS {
+        s.stash_from[slot] = from;
+    }
+}
+
+/// The raft partition the stashed publish was committed on, plus one.
+pub fn stash_from(s: &Correlate, slot: usize) -> u8 {
+    s.stash_from.get(slot).copied().unwrap_or(0)
+}
+
 /// Borrow the stashed envelope.
 pub fn stash_env(s: &Correlate, slot: usize) -> &[u8] {
     if slot >= STASH_SLOTS {
@@ -264,7 +296,6 @@ pub fn init(s: &mut Correlate) {
     for p in s.pending.iter_mut() {
         *p = PendingCorrelation::zero();
     }
-    s.next_correlation_id = 0;
     s.dropped = 0;
     s.pending_active = 0;
     s.ack_parked = 0;
@@ -333,12 +364,74 @@ pub fn allocate(
                 op,
                 active: 1,
                 ts_ms: now,
+                conn_id: 0,
             };
             s.pending_active = s.pending_active.saturating_add(1);
             return Some(cid);
         }
     }
     None
+}
+
+/// [`allocate`] for a session operation (CONNECT, SUBSCRIBE, UNSUBSCRIBE)
+/// of `conn_id`'s client: it is held until its entry applies, which is when
+/// the client is answered, rather than until its assignment.
+pub fn allocate_for(
+    s: &mut Correlate,
+    session_slot: u32,
+    conn_id: u16,
+    packet_id: u16,
+    op: u8,
+    now: u64,
+) -> Option<u64> {
+    let cid = allocate(s, session_slot, packet_id, op, now)?;
+    if let Some(p) = find_mut(s, cid) {
+        p.conn_id = conn_id;
+    }
+    Some(cid)
+}
+
+fn find_mut(s: &mut Correlate, cid: u64) -> Option<&mut PendingCorrelation> {
+    s.pending
+        .iter_mut()
+        .find(|p| p.active == 1 && p.correlation_id == cid)
+}
+
+/// The operation a pending correlation is for.
+pub fn op_of(s: &Correlate, cid: u64) -> Option<u8> {
+    s.pending
+        .iter()
+        .find(|p| p.active == 1 && p.correlation_id == cid)
+        .map(|p| p.op)
+}
+
+/// The connection a session operation's answer goes to.
+pub fn conn_of(s: &Correlate, cid: u64) -> Option<u16> {
+    s.pending
+        .iter()
+        .find(|p| p.active == 1 && p.correlation_id == cid)
+        .map(|p| p.conn_id)
+}
+
+/// A pending operation among `ops` issued more than `timeout_ms` ago.
+pub fn overdue(s: &Correlate, ops: &[u8], now: u64, timeout_ms: u64) -> Option<u64> {
+    s.pending
+        .iter()
+        .find(|p| p.active == 1 && ops.contains(&p.op) && now.wrapping_sub(p.ts_ms) > timeout_ms)
+        .map(|p| p.correlation_id)
+}
+
+/// Free the pending operations among `ops` whose answer would go to
+/// `conn_id`: it closed, and its id is the next client's.
+pub fn forget_conn(s: &mut Correlate, conn_id: u16, ops: &[u8]) {
+    let mut n = 0u32;
+    for p in s.pending.iter_mut() {
+        if p.active == 1 && p.conn_id == conn_id && ops.contains(&p.op) {
+            *p = PendingCorrelation::zero();
+            n += 1;
+        }
+    }
+    s.pending_active = s.pending_active.saturating_sub(n);
 }
 
 /// Issue time of a pending correlation, for age accounting before it
@@ -409,6 +502,13 @@ pub fn dlv_parked_for_slot(s: &Correlate, session_slot: u32) -> bool {
     let want = session_slot.to_le_bytes();
     (0..PENDING_DLV_SLOTS)
         .any(|i| s.dlv_active[i] == 1 && s.dlv_len[i] >= 4 && s.dlv_env[i][..4] == want)
+}
+
+/// Whether the delivery parked in `slot` is `session_slot`'s.
+pub fn dlv_for_slot(s: &Correlate, slot: usize, session_slot: u32) -> bool {
+    dlv_is_active(s, slot)
+        && s.dlv_len[slot] >= 4
+        && s.dlv_env[slot][..4] == session_slot.to_le_bytes()
 }
 
 /// True while an ack registration for `session_slot` is parked.

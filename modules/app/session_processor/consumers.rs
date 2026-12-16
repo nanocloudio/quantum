@@ -70,7 +70,8 @@ struct KGroup {
     active: u8,
     name_len: u8,
     proto_len: u8,
-    _pad: u8,
+    /// The raft partition its records came from, plus one (0 = none yet).
+    raft_part: u8,
     generation: i32,
     member_seq: u32,
     name: [u8; KG_NAME],
@@ -84,7 +85,7 @@ impl KGroup {
             active: 0,
             name_len: 0,
             proto_len: 0,
-            _pad: 0,
+            raft_part: 0,
             generation: 0,
             member_seq: 0,
             name: [0; KG_NAME],
@@ -100,7 +101,8 @@ struct KOffset {
     active: u8,
     group_len: u8,
     topic_len: u8,
-    _pad: u8,
+    /// The raft partition it was committed on, plus one (0 = none yet).
+    raft_part: u8,
     partition: u16,
     _pad2: u16,
     offset: i64,
@@ -114,7 +116,7 @@ impl KOffset {
             active: 0,
             group_len: 0,
             topic_len: 0,
-            _pad: 0,
+            raft_part: 0,
             partition: 0,
             _pad2: 0,
             offset: -1,
@@ -279,6 +281,85 @@ pub fn init(s: &mut Consumers) {
     for c in s.amqp.iter_mut() {
         *c = AmqpConsumer::zero();
     }
+}
+
+// ── Snapshot image ──────────────────────────────────────────────────
+
+/// Note that the raft partition tagged `raft_part` committed this offset.
+#[cfg(feature = "kafka")]
+pub fn offset_applied(
+    s: &mut Consumers,
+    group: &[u8],
+    topic: &[u8],
+    partition: u16,
+    raft_part: u8,
+) {
+    if let Some(o) = s.offsets.iter_mut().find(|o| {
+        o.active == 1
+            && o.partition == partition
+            && &o.group[..o.group_len as usize] == group
+            && &o.topic[..o.topic_len as usize] == topic
+    }) {
+        o.raft_part = raft_part;
+    }
+}
+
+/// Note that the raft partition tagged `raft_part` carries this group's
+/// records.
+#[cfg(feature = "kafka")]
+pub fn group_applied(s: &mut Consumers, name: &[u8], raft_part: u8) {
+    if let Some(gi) = group_find_idx(s, name) {
+        s.groups[gi].raft_part = raft_part;
+    }
+}
+
+/// Drop every group and offset of the raft partition tagged `raft_part`.
+#[cfg(feature = "kafka")]
+pub fn image_begin(s: &mut Consumers, raft_part: u8) {
+    for g in s.groups.iter_mut() {
+        if g.active == 1 && g.raft_part == raft_part {
+            *g = KGroup::zero();
+        }
+    }
+    for o in s.offsets.iter_mut() {
+        if o.active == 1 && o.raft_part == raft_part {
+            *o = KOffset::zero();
+        }
+    }
+}
+
+/// Committed offset `i` of that partition: group, topic, partition, offset.
+#[cfg(feature = "kafka")]
+pub fn image_offset(s: &Consumers, i: usize, raft_part: u8) -> Option<(&[u8], &[u8], u16, i64)> {
+    let o = s.offsets.get(i)?;
+    (o.active == 1 && o.raft_part == raft_part).then(|| {
+        (
+            &o.group[..usize::from(o.group_len)],
+            &o.topic[..usize::from(o.topic_len)],
+            o.partition,
+            o.offset,
+        )
+    })
+}
+
+/// Group `gi` of that partition: name and generation.
+#[cfg(feature = "kafka")]
+pub fn image_group(s: &Consumers, gi: usize, raft_part: u8) -> Option<(&[u8], i32)> {
+    let g = s.groups.get(gi)?;
+    (g.active == 1 && g.raft_part == raft_part)
+        .then(|| (&g.name[..usize::from(g.name_len)], g.generation))
+}
+
+/// Member `mi` of group `gi`: id and assignment.
+#[cfg(feature = "kafka")]
+pub fn image_member(s: &Consumers, gi: usize, mi: usize) -> Option<(&[u8], &[u8])> {
+    let m = s.groups.get(gi)?.members.get(mi)?;
+    (m.active == 1).then(|| {
+        (
+            &m.id[..usize::from(m.id_len)],
+            &m.assign[..usize::from(m.assign_len)],
+        )
+    })
 }
 
 // ── Groups ──────────────────────────────────────────────────────────

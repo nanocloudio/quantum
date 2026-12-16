@@ -104,8 +104,8 @@ Then `sudo systemctl restart quantum`.
 
 ## Runtime state
 
-The runtime writes WAL segments (`wal/`), Raft metadata (`raft/`)
-and snapshot state (`data/`) under its working directory, and
+The runtime writes WAL segments and snapshots (`wal/`) and Raft
+metadata (`raft/`) under its working directory, and
 `fluxor run` regenerates the derived `node.img`
 there too (`target/linux/<config>/`). The shipped unit therefore
 runs with `/var/lib/quantum` as its working directory, so everything

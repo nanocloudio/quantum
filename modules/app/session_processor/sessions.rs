@@ -58,8 +58,9 @@ pub struct Inflight {
     /// be re-registered exactly.
     partition_id: u16,
     direction: u8,
-    /// QoS 2 publisher flow: the PUBREC has been emitted, so a further
-    /// durability completion for the PUBLISH owes the client nothing.
+    /// QoS 2 publisher flow: the PUBLISH committed and its PUBREC went out
+    /// (or is owed on a retransmission), so a further durability completion
+    /// for the PUBLISH owes the client nothing.
     rec_sent: u8,
     active: u8,
 }
@@ -78,6 +79,17 @@ impl Inflight {
             direction: 0,
             rec_sent: 0,
             active: 0,
+        }
+    }
+
+    /// This flow as the in-flight gate judges it; `publish_dir` is the
+    /// client's publish direction.
+    fn gate_flow(&self, publish_dir: u8) -> gate::GateFlow {
+        gate::GateFlow {
+            publish: self.direction == publish_dir,
+            qos: self.qos,
+            phase: self.phase,
+            rec_sent: self.rec_sent == 1,
         }
     }
 }
@@ -104,13 +116,29 @@ pub struct Session {
     persisted: u8,
     /// 1 if the most recent CONNECT carried clean_start=true.
     clean_start: u8,
-    /// 1 between CONNECT receipt and the matching `QOP_CONNECT` commit.
-    /// Propose-side admission may need to route follow-up packets from
-    /// the same `conn_id` before the durable session record exists; the
-    /// transient flag lets `find_session_by_conn` find the slot during
-    /// that window. Cleared on apply when the slot becomes durable. See
-    /// docs/architecture/apply_path.md §Optimistic CONNACK.
+    /// 1 between a CONNECT's receipt here and the commit that answers it:
+    /// the slot, whose durable record may not exist yet, is held for it.
+    /// Everything else about the CONNECT takes effect at the commit.
     transient: u8,
+    /// The tag of the CONNECT `transient` waits for. A client id's later
+    /// CONNECT replaces it, so an earlier one's commit answers nobody.
+    pending_cid: u64,
+    /// 1 from a CONNECT's commit to the commit of its connection's end, on
+    /// every node. `active` says the connection is this node's.
+    connected: u8,
+    /// The replica id of the node the last CONNECT came through.
+    origin: u8,
+    /// The log index of the last CONNECT (0: not known), which its
+    /// connection's DISCONNECT names (`wire::QOP_DISCONNECT`).
+    connect_index: u64,
+    /// The connection ended here and its DISCONNECT has not committed: its
+    /// reason plus one (0: none owed), and when it was last proposed.
+    end_owed: u8,
+    end_proposed_ms: u64,
+    /// The session expiry interval the client's DISCONNECT asked for, which
+    /// the owed one carries.
+    end_has_expiry: u8,
+    end_expiry_s: u32,
     last_activity_ms: u64,
     keep_alive_ms: u32,
     next_msg_id: u32,
@@ -136,9 +164,8 @@ pub struct Session {
     ///   * `u32::MAX`    — never expire (sweep skips the slot).
     ///   * anything else — purge at `disconnected_at_ms + session_expiry_s * 1000`.
     session_expiry_s: u32,
-    /// Wall-clock millis when the slot last transitioned to
-    /// `persisted == 1`. Used by the expiry sweep; meaningful only
-    /// while `persisted == 1`.
+    /// Wall-clock millis of the last connection's end, which the expiry
+    /// sweep counts from; until it ends, of the CONNECT that opened it.
     disconnected_at_ms: u64,
     /// MQTT 5 §3.1.2.11.3 ReceiveMaximum — the client's cap on
     /// concurrent unacked QoS 1+2 publishes the broker may have in
@@ -189,6 +216,14 @@ impl Session {
             persisted: 0,
             clean_start: 0,
             transient: 0,
+            pending_cid: 0,
+            connected: 0,
+            origin: 0,
+            connect_index: 0,
+            end_owed: 0,
+            end_proposed_ms: 0,
+            end_has_expiry: 0,
+            end_expiry_s: 0,
             last_activity_ms: 0,
             keep_alive_ms: 0,
             next_msg_id: 1,
@@ -321,7 +356,15 @@ pub struct Sessions {
     /// Exclusive upper bound; 0 means `MAX_SESSIONS`.
     alloc_hi: u16,
     lent: [u8; MAX_SESSIONS],
+
+    /// The raft partition each session's record came from, plus one (0 =
+    /// none yet), with [`PART_STALE`] set while an image of that partition
+    /// is going in and has not named the session.
+    part: [u8; MAX_SESSIONS],
 }
+
+/// On a session's partition: the image being installed has not named it.
+const PART_STALE: u8 = 0x80;
 
 /// Restrict new-session allocation to `[lo, hi)` (`hi == 0` means the
 /// whole table). Must be set before the table is built, since the free
@@ -477,6 +520,9 @@ fn reindex(s: &mut Sessions, si: usize) {
         s.idx_in_conn[si] = 1;
     }
 
+    if !want_stream {
+        s.part[si] = 0;
+    }
     if !want_stream
         && s.in_free[si] == 0
         && s.lent[si] == 0
@@ -681,7 +727,6 @@ pub fn is_active(s: &Sessions, si: usize) -> bool {
 /// without touching its record.
 #[derive(Clone, Copy)]
 pub struct SessionView {
-    pub conn_id: u16,
     pub active: bool,
     pub transient: bool,
     pub keep_alive_ms: u32,
@@ -698,7 +743,6 @@ pub fn view(s: &Sessions, si: usize) -> Option<SessionView> {
         return None;
     }
     Some(SessionView {
-        conn_id: x.conn_id,
         active: x.active == 1,
         transient: x.transient == 1,
         keep_alive_ms: x.keep_alive_ms,
@@ -715,11 +759,101 @@ pub fn is_transient(s: &Sessions, si: usize) -> bool {
     si < MAX_SESSIONS && s.slots[si].transient == 1
 }
 
-pub fn conn_id(s: &Sessions, si: usize) -> u16 {
-    if si < MAX_SESSIONS {
-        s.slots[si].conn_id
-    } else {
-        0
+/// The connected client's connection; `None` while there is none. An
+/// ACTIVE session can have none: its connection is unbound as soon as it
+/// ends, and the session stays active until the DISCONNECT commits. Nor has
+/// one whose CONNECT has not committed: its client may be sent nothing
+/// before the CONNACK. Never read that gap as connection 0, which is
+/// another client's.
+pub fn conn_id(s: &Sessions, si: usize) -> Option<u16> {
+    bound_conn(s, si).filter(|_| !is_transient(s, si))
+}
+
+/// The connection the slot is bound to, let in or not.
+pub fn bound_conn(s: &Sessions, si: usize) -> Option<u16> {
+    let x = s.slots.get(si)?;
+    (x.conn_bound == 1).then_some(x.conn_id)
+}
+
+/// Whether the session ends with its connection, keeping nothing for a
+/// reconnect: one whose expiry interval is 0 (MQTT 5 §3.1.2.11.2), which
+/// an MQTT 3.1.1 clean session's is.
+pub fn ends_with_connection(s: &Sessions, si: usize) -> bool {
+    session_expiry_s(s, si) == 0
+}
+
+/// Whether a committed CONNECT's connection has not been ended by the log.
+pub fn is_connected(s: &Sessions, si: usize) -> bool {
+    si < MAX_SESSIONS && s.slots[si].connected == 1
+}
+
+/// Whether the durable record exists on this node.
+pub fn is_present(s: &Sessions, si: usize) -> bool {
+    si < MAX_SESSIONS && s.slots[si].present == 1
+}
+
+/// The log index of the session's last CONNECT.
+pub fn connect_index(s: &Sessions, si: usize) -> u64 {
+    s.slots.get(si).map_or(0, |x| x.connect_index)
+}
+
+/// The tag of the CONNECT the slot is held for.
+pub fn pending_cid(s: &Sessions, si: usize) -> Option<u64> {
+    let x = s.slots.get(si)?;
+    (x.transient == 1).then_some(x.pending_cid)
+}
+
+/// The session's connection ended here for `reason`: its DISCONNECT is owed
+/// to the log until one commits.
+pub fn owe_end(s: &mut Sessions, si: usize, reason: u8) {
+    if let Some(x) = s.slots.get_mut(si) {
+        x.end_owed = reason.wrapping_add(1);
+        x.end_proposed_ms = 0;
+    }
+}
+
+/// The owed DISCONNECT's reason and when it was last proposed (0: not yet).
+pub fn end_owed(s: &Sessions, si: usize) -> Option<(u8, u64)> {
+    let x = s.slots.get(si)?;
+    Some((x.end_owed.checked_sub(1)?, x.end_proposed_ms))
+}
+
+/// The owed DISCONNECT was refused, or did not commit: propose it again.
+pub fn retry_end(s: &mut Sessions, si: usize) {
+    if let Some(x) = s.slots.get_mut(si) {
+        x.end_proposed_ms = 0;
+    }
+}
+
+/// The expiry interval the client's DISCONNECT set.
+pub fn set_end_expiry(s: &mut Sessions, si: usize, secs: u32) {
+    if let Some(x) = s.slots.get_mut(si) {
+        x.end_has_expiry = 1;
+        x.end_expiry_s = secs;
+    }
+}
+
+pub fn end_expiry(s: &Sessions, si: usize) -> Option<u32> {
+    let x = s.slots.get(si)?;
+    (x.end_has_expiry == 1).then_some(x.end_expiry_s)
+}
+
+/// Whether the log has the session connected through node `self_id` for
+/// more than `after_ms`, and this node, which is it, has no such client.
+pub fn orphaned(s: &Sessions, si: usize, self_id: u8, now: u64, after_ms: u64) -> bool {
+    s.slots.get(si).is_some_and(|x| {
+        x.present == 1
+            && x.connected == 1
+            && x.origin == self_id
+            && x.active == 0
+            && x.transient == 0
+            && now.saturating_sub(x.disconnected_at_ms) > after_ms
+    })
+}
+
+pub fn note_end_proposed(s: &mut Sessions, si: usize, now: u64) {
+    if let Some(x) = s.slots.get_mut(si) {
+        x.end_proposed_ms = now.max(1);
     }
 }
 
@@ -800,31 +934,49 @@ pub fn reset_delivery_state(s: &mut Sessions, si: usize) {
     s.slots[si].next_msg_id = 1;
 }
 
-/// Bind a freshly-admitted connection to an existing slot on the
-/// propose side. `mark_transient` then flags it pending apply.
-pub fn rebind(
-    s: &mut Sessions,
-    si: usize,
-    conn_id: u16,
-    protocol: u8,
-    clean_start: bool,
-    keep_alive_ms: u32,
-) {
+/// Hold an existing session's slot for a CONNECT from `conn_id` proposed
+/// under `cid`. What the CONNECT asks for takes effect when it commits.
+pub fn hold_for_connect(s: &mut Sessions, si: usize, conn_id: u16, cid: u64) {
     if si >= MAX_SESSIONS {
         return;
     }
     let x = &mut s.slots[si];
     x.conn_id = conn_id;
     x.conn_bound = 1;
-    x.protocol = protocol;
-    x.clean_start = u8::from(clean_start);
-    x.keep_alive_ms = keep_alive_ms;
+    x.transient = 1;
+    x.pending_cid = cid;
     reindex(s, si);
 }
 
-/// Occupy a free slot for a CONNECT that has no prior session. `active`
-/// flips at QOP_CONNECT apply; until then the slot is transient.
-pub fn open_transient(s: &mut Sessions, si: usize, p: ConnectParams, conn_id: u16, now: u64) {
+/// The CONNECT the slot is held for will not commit: give up the hold and
+/// its connection. A slot with no durable record is freed.
+pub fn release_hold(s: &mut Sessions, si: usize) {
+    if si >= MAX_SESSIONS || s.slots[si].transient == 0 {
+        return;
+    }
+    if s.slots[si].present == 0 {
+        clear(s, si);
+        return;
+    }
+    let x = &mut s.slots[si];
+    x.transient = 0;
+    x.pending_cid = 0;
+    x.conn_id = 0;
+    x.conn_bound = 0;
+    reindex(s, si);
+}
+
+/// Occupy a free slot for a CONNECT that has no prior session, proposed
+/// under `cid`. `active` flips at QOP_CONNECT apply; until then the slot is
+/// transient.
+pub fn open_transient(
+    s: &mut Sessions,
+    si: usize,
+    p: ConnectParams,
+    conn_id: u16,
+    cid: u64,
+    now: u64,
+) {
     if si >= MAX_SESSIONS {
         return;
     }
@@ -837,6 +989,7 @@ pub fn open_transient(s: &mut Sessions, si: usize, p: ConnectParams, conn_id: u1
     x.conn_id = conn_id;
     x.conn_bound = 1;
     x.transient = 1;
+    x.pending_cid = cid;
     x.clean_start = u8::from(p.clean_start);
     x.keep_alive_ms = p.keep_alive_ms;
     x.last_activity_ms = now;
@@ -857,12 +1010,16 @@ pub struct ConnectParams {
     pub protocol: u8,
     pub clean_start: bool,
     pub keep_alive_ms: u32,
+    /// The node the client is connected to, and the entry's log index (0
+    /// where there is none yet).
+    pub origin: u8,
+    pub connect_index: u64,
 }
 
 /// Apply a committed CONNECT. Bumps the session generation — the
 /// fencing token every in-flight round-trip is validated against —
 /// and clears `persisted`, since the session is no longer parked.
-pub fn commit_connect(s: &mut Sessions, si: usize, p: ConnectParams) {
+pub fn commit_connect(s: &mut Sessions, si: usize, p: ConnectParams, now: u64) {
     if si >= MAX_SESSIONS {
         return;
     }
@@ -874,26 +1031,42 @@ pub fn commit_connect(s: &mut Sessions, si: usize, p: ConnectParams) {
     x.protocol = p.protocol;
     x.clean_start = u8::from(p.clean_start);
     x.keep_alive_ms = p.keep_alive_ms;
+    x.origin = p.origin;
+    x.connect_index = p.connect_index;
+    x.connected = 1;
+    x.disconnected_at_ms = now;
+    x.end_owed = 0;
+    x.end_has_expiry = 0;
     x.present = 1;
     x.persisted = 0;
     reindex(s, si);
 }
 
-/// Leader path: the propose-side admitted this session, apply now makes
-/// it durable.
+/// The CONNECT the slot was held for committed: its client is connected.
 pub fn mark_active(s: &mut Sessions, si: usize) {
     if si < MAX_SESSIONS {
         s.slots[si].active = 1;
         s.slots[si].transient = 0;
+        s.slots[si].pending_cid = 0;
         reindex(s, si);
     }
 }
 
-/// Follower / replay path under `!clean_start`: park the durable record
-/// so a later reconnect on this node can resurrect it.
-pub fn mark_persisted(s: &mut Sessions, si: usize) {
+/// The session is another connection's now, on another node or worker, or
+/// nobody's: no client of this node holds it.
+pub fn mark_inactive(s: &mut Sessions, si: usize) {
+    if si < MAX_SESSIONS {
+        s.slots[si].active = 0;
+        reindex(s, si);
+    }
+}
+
+/// A session that outlives its connection, whose client is not this
+/// node's: kept from `now` so that a later reconnect here can resume it.
+pub fn mark_persisted(s: &mut Sessions, si: usize, now: u64) {
     if si < MAX_SESSIONS {
         s.slots[si].persisted = 1;
+        s.slots[si].disconnected_at_ms = now;
         reindex(s, si);
     }
 }
@@ -918,23 +1091,20 @@ pub fn set_receive_maximum(s: &mut Sessions, si: usize, n: u16) {
     }
 }
 
-pub fn mark_transient(s: &mut Sessions, si: usize) {
-    if si < MAX_SESSIONS {
-        s.slots[si].transient = 1;
-        reindex(s, si);
-    }
-}
-
 /// Take the session out of service. `persisted` decides whether the
 /// slot is parked for a matching reconnect (stamping the disconnect
-/// time so the expiry sweep can purge it) or dropped outright.
+/// time so the expiry sweep can purge it) or dropped outright. A CONNECT
+/// the slot is held for keeps its hold.
 pub fn close(s: &mut Sessions, si: usize, persisted: bool, now: u64) {
     if si >= MAX_SESSIONS {
         return;
     }
     let x = &mut s.slots[si];
     x.active = 0;
-    x.transient = 0;
+    x.connected = 0;
+    x.connect_index = 0;
+    x.end_owed = 0;
+    x.end_has_expiry = 0;
     if persisted {
         x.persisted = 1;
         x.disconnected_at_ms = now;
@@ -963,10 +1133,6 @@ pub fn receive_maximum(s: &Sessions, si: usize) -> u16 {
     } else {
         0
     }
-}
-
-pub fn clean_start(s: &Sessions, si: usize) -> bool {
-    si < MAX_SESSIONS && s.slots[si].clean_start != 0
 }
 
 /// Free the slot entirely.
@@ -1096,7 +1262,14 @@ pub fn export_record(
     book: &[u8],
     tail: &[u8],
 ) -> usize {
-    if !holds(s, si) || out.len() < RECORD_MAX {
+    let need = RECORD_FIXED
+        + MAX_WILL_TOPIC
+        + MAX_WILL_PAYLOAD
+        + MAX_INFLIGHT_PER_SESSION * INFLIGHT_RECORD
+        + 2
+        + book.len()
+        + tail.len();
+    if !holds(s, si) || out.len() < need {
         return 0;
     }
     let x = &s.slots[si];
@@ -1233,27 +1406,48 @@ pub fn import_record(
     generation: SessionGeneration,
     now: u64,
 ) -> bool {
-    let Some((tenant, stream_hash, _, _)) = record_identity(blob) else {
+    let mut x = Session::zero();
+    let Some((prefetch, outstanding)) = parse_record(blob, now, &mut x) else {
         return false;
     };
     if si >= MAX_SESSIONS {
         return false;
     }
-    if holds(s, si) && (s.slots[si].tenant != tenant || s.slots[si].stream_hash != stream_hash) {
+    if holds(s, si) && (s.slots[si].tenant != x.tenant || s.slots[si].stream_hash != x.stream_hash)
+    {
         return false;
     }
+    x.session_generation = generation;
+    // Bound and live on this worker: the anchor kept the connection.
+    x.conn_id = conn_id;
+    x.conn_bound = 1;
+    x.present = 1;
+    x.active = 1;
+    x.connected = 1;
+    s.lent[si] = 0;
+    s.slots[si] = x;
+    s.prefetch_credit[si] = prefetch;
+    s.sub_outstanding[si] = outstanding;
+    reindex(s, si);
+    true
+}
+
+/// Read a record into `x`: everything but where the session is attached.
+/// Returns its prefetch credit and outstanding count, or `None` for a blob
+/// that is not a record.
+fn parse_record(blob: &[u8], now: u64, x: &mut Session) -> Option<(u32, u32)> {
+    let (tenant, stream_hash, generation, _) = record_identity(blob)?;
     let mut p = RECORD_IDENTITY;
     macro_rules! rd {
         ($n:expr) => {{
             if p + $n > blob.len() {
-                return false;
+                return None;
             }
             let at = p;
             p += $n;
             at
         }};
     }
-    let mut x = Session::zero();
     x.tenant = tenant;
     x.stream_hash = stream_hash;
     x.session_generation = generation;
@@ -1286,7 +1480,7 @@ pub fn import_record(
     let at = rd!(2);
     let wt = usize::from(u16::from_le_bytes([blob[at], blob[at + 1]]));
     if wt > MAX_WILL_TOPIC {
-        return false;
+        return None;
     }
     let at = rd!(wt);
     x.will_topic[..wt].copy_from_slice(&blob[at..at + wt]);
@@ -1294,7 +1488,7 @@ pub fn import_record(
     let at = rd!(2);
     let wp = usize::from(u16::from_le_bytes([blob[at], blob[at + 1]]));
     if wp > MAX_WILL_PAYLOAD {
-        return false;
+        return None;
     }
     let at = rd!(wp);
     x.will_payload[..wp].copy_from_slice(&blob[at..at + wp]);
@@ -1302,7 +1496,7 @@ pub fn import_record(
     let at = rd!(1);
     let n = usize::from(blob[at]);
     if n > MAX_INFLIGHT_PER_SESSION {
-        return false;
+        return None;
     }
     for i in 0..n {
         let at = rd!(INFLIGHT_RECORD);
@@ -1329,19 +1523,184 @@ pub fn import_record(
             active: 1,
         };
     }
-    // Bound and live on this worker: the anchor kept the connection.
-    x.conn_id = conn_id;
-    x.conn_bound = 1;
+    Some((prefetch, outstanding))
+}
+
+// ── Snapshot image ──────────────────────────────────────────────────
+//
+// A session in an image is its handoff record behind what that record does
+// not carry, since a handoff only moves sessions with a live client:
+//   [offline_ms:u64]  how long it has been offline, 0 for one that is not
+//   [will_in_ms:u64]  until its delayed Will fires, plus one; 0 = none due
+//   [connect_index:u64][origin:u8][connected:u8]  its last CONNECT
+// It names the session by `(tenant, stream_hash)`: the node restoring it
+// gives it a slot of its own.
+
+/// The image prefix before the handoff record.
+const IMAGE_PREFIX: usize = 8 + 8 + 8 + 1 + 1;
+/// Largest session in an image.
+pub const IMAGE_MAX: usize = IMAGE_PREFIX
+    + RECORD_FIXED
+    + MAX_WILL_TOPIC
+    + MAX_WILL_PAYLOAD
+    + MAX_INFLIGHT_PER_SESSION * INFLIGHT_RECORD
+    + 2;
+
+/// Note that session `si`'s record was applied from `partition`.
+pub fn set_partition(s: &mut Sessions, si: usize, partition: u8) {
+    if si < MAX_SESSIONS {
+        s.part[si] = partition + 1;
+    }
+}
+
+/// The partition session `si`'s record came from.
+pub fn partition(s: &Sessions, si: usize) -> Option<u8> {
+    (*s.part.get(si)? & !PART_STALE).checked_sub(1)
+}
+
+/// Write session `si` for an image of `partition` into `out`. 0 when its
+/// record is not that partition's.
+pub fn image_export(s: &Sessions, si: usize, partition: u8, now: u64, out: &mut [u8]) -> usize {
+    if si >= MAX_SESSIONS || s.part[si] != partition + 1 || s.slots[si].present == 0 {
+        return 0;
+    }
+    let x = &s.slots[si];
+    let Some((prefix, record)) = out.split_at_mut_checked(IMAGE_PREFIX) else {
+        return 0;
+    };
+    let offline = if x.connected == 0 && x.persisted == 1 {
+        now.wrapping_sub(x.disconnected_at_ms)
+    } else {
+        0
+    };
+    let will_in = match x.pending_will_fire_at_ms {
+        0 => 0,
+        at => at.saturating_sub(now) + 1,
+    };
+    prefix[..8].copy_from_slice(&offline.to_le_bytes());
+    prefix[8..16].copy_from_slice(&will_in.to_le_bytes());
+    prefix[16..24].copy_from_slice(&x.connect_index.to_le_bytes());
+    prefix[24] = x.origin;
+    prefix[25] = x.connected;
+    match export_record(s, si, now, record, &[], &[]) {
+        0 => 0,
+        n => IMAGE_PREFIX + n,
+    }
+}
+
+/// Every session of `partition` is stale until the image going in names it.
+/// Its slot, connection and queued deliveries stay as they are meanwhile.
+pub fn image_begin(s: &mut Sessions, partition: u8) {
+    for p in s.part.iter_mut() {
+        if *p == partition + 1 {
+            *p |= PART_STALE;
+        }
+    }
+}
+
+/// Put a session from an image of `partition` in place: over the one this
+/// node holds for the same client, which keeps its slot and its connection,
+/// or in a free slot, offline. Returns the slot, or `None` for a record that
+/// does not parse or a full table.
+pub fn image_restore(s: &mut Sessions, partition: u8, now: u64, blob: &[u8]) -> Option<usize> {
+    let offline = u64::from_le_bytes(*blob.first_chunk::<8>()?);
+    let will_in = u64::from_le_bytes(*blob.get(8..)?.first_chunk::<8>()?);
+    let mut x = Session::zero();
+    parse_record(blob.get(IMAGE_PREFIX..)?, now, &mut x)?;
+    x.connect_index = u64::from_le_bytes(*blob.get(16..)?.first_chunk::<8>()?);
+    x.origin = *blob.get(24)?;
+    x.connected = u8::from(*blob.get(25)? != 0);
     x.present = 1;
-    x.active = 1;
-    x.persisted = 0;
-    x.transient = 0;
-    s.lent[si] = 0;
+    x.pending_will_fire_at_ms = if will_in == 0 { 0 } else { now + will_in };
+    // Of the packets in flight, what the log makes every replica hold: the
+    // publisher's QoS 2 flows that are open. What a subscriber is owed is in
+    // the delivery ledger.
+    for e in x.inflight.iter_mut() {
+        e.correlation_id = 0;
+        if e.direction != super::INFLIGHT_PUB
+            || e.qos != 2
+            || (e.rec_sent == 0 && e.phase != QOS2_PUBREL)
+        {
+            *e = Inflight::zero();
+        }
+    }
+    let held = find_by_stream(s, x.tenant, x.stream_hash);
+    let si = match held {
+        Some(si) => si,
+        None => allocate(s)?,
+    };
+    let old = s.slots[si];
+    if held.is_some() && (old.active == 1 || old.transient == 1) {
+        // A client of this node's: its connection, and what is in flight
+        // with it, are newer than the image.
+        x.conn_id = old.conn_id;
+        x.conn_bound = old.conn_bound;
+        x.active = old.active;
+        x.transient = old.transient;
+        x.pending_cid = old.pending_cid;
+        x.end_owed = old.end_owed;
+        x.end_has_expiry = old.end_has_expiry;
+        x.end_expiry_s = old.end_expiry_s;
+        x.last_activity_ms = old.last_activity_ms;
+        x.next_msg_id = x.next_msg_id.max(old.next_msg_id);
+        x.inflight = old.inflight;
+        x.pending_will_fire_at_ms = 0;
+    } else {
+        x.persisted = u8::from(x.session_expiry_s != 0);
+        x.disconnected_at_ms = now.wrapping_sub(offline);
+    }
     s.slots[si] = x;
-    s.prefetch_credit[si] = prefetch;
-    s.sub_outstanding[si] = outstanding;
+    s.part[si] = partition + 1;
     reindex(s, si);
-    true
+    Some(si)
+}
+
+/// A place for what a session is owed, when the image that owes it arrives
+/// before the one that holds the session: offline and persisted under its
+/// identity, to be filled by its own partition's image or log, and dropped
+/// after `expiry_s` if neither does.
+pub fn image_placeholder(
+    s: &mut Sessions,
+    tenant: TenantId,
+    stream_hash: StreamHash,
+    partition: u8,
+    expiry_s: u32,
+    now: u64,
+) -> Option<usize> {
+    let si = allocate(s)?;
+    let x = &mut s.slots[si];
+    *x = Session::zero();
+    x.tenant = tenant;
+    x.stream_hash = stream_hash;
+    x.present = 1;
+    x.persisted = 1;
+    x.session_expiry_s = expiry_s;
+    x.disconnected_at_ms = now;
+    s.part[si] = partition + 1;
+    reindex(s, si);
+    Some(si)
+}
+
+/// The image of `partition` is in: end the sessions it did not name.
+/// `on_gone` takes each one's slot and its connection, if it had one.
+pub fn image_end(
+    s: &mut Sessions,
+    partition: u8,
+    mut on_gone: impl FnMut(usize, Option<u16>),
+) -> u32 {
+    let mut gone = 0u32;
+    for si in 0..MAX_SESSIONS {
+        if s.part[si] != (partition + 1) | PART_STALE {
+            continue;
+        }
+        let conn = bound_conn(s, si);
+        on_gone(si, conn);
+        s.slots[si] = Session::zero();
+        clear_flow(s, si);
+        reindex(s, si);
+        gone += 1;
+    }
+    gone
 }
 
 /// Every active inflight entry at `si`, for re-registration after an
@@ -1554,6 +1913,38 @@ pub fn inflight_add(
     s.slots[si].allocate_inflight(packet_id, qos, direction)
 }
 
+/// [`inflight_add`] for a flow that must not be turned away by a full
+/// table: the slot of the first flow that can do without one
+/// (`gate::yields_slot`) is given to it. `None` only when every slot is
+/// still owed an answer.
+pub fn inflight_admit(
+    s: &mut Sessions,
+    si: usize,
+    packet_id: u16,
+    qos: u8,
+    direction: u8,
+    publish_dir: u8,
+) -> Option<usize> {
+    if let Some(ii) = inflight_add(s, si, packet_id, qos, direction) {
+        return Some(ii);
+    }
+    let slot = s.slots.get_mut(si)?;
+    let yields = slot
+        .inflight
+        .iter()
+        .position(|e| e.active == 1 && gate::yields_slot(&e.gate_flow(publish_dir)))?;
+    slot.inflight[yields].active = 0;
+    slot.allocate_inflight(packet_id, qos, direction)
+}
+
+/// Record that the flow's PUBLISH committed: its PUBREC is due now, and a
+/// retransmission of it is answered at once.
+pub fn inflight_mark_rec_sent(s: &mut Sessions, si: usize, ii: usize) {
+    if si < MAX_SESSIONS && ii < MAX_INFLIGHT_PER_SESSION {
+        s.slots[si].inflight[ii].rec_sent = 1;
+    }
+}
+
 pub fn inflight_release(s: &mut Sessions, si: usize, ii: usize) {
     if si < MAX_SESSIONS && ii < MAX_INFLIGHT_PER_SESSION {
         s.slots[si].inflight[ii].active = 0;
@@ -1598,41 +1989,60 @@ pub fn inflight_set_wal_index(
     }
 }
 
-/// Find an in-flight QoS packet by id and direction.
-/// Release every SUBSCRIBER-side inflight slot on this session and
-/// reset its outstanding count. Returns how many were released.
+/// Release the SUBSCRIBER-side inflight slots of the session at `si` whose
+/// packet ids are not in `owed`, and count the rest as outstanding.
+/// Returns how many were released.
 ///
-/// Called when a session is resumed on a new connection. MQTT 3.1.1
-/// §4.4 says the server must RE-SEND unacknowledged QoS 1+ publishes on
-/// resume — but a subscriber-side slot records only `(packet_id, qos,
-/// phase)`; `correlation_id` is 0 for these by construction and no
-/// reference to the message body is kept, so the broker no longer knows
-/// what to send. Those messages are already unrecoverable.
-///
-/// Given that, holding the slots is strictly worse than dropping them:
-/// they keep counting toward `ReceiveMaximum`, so after enough resumed
-/// sessions the outstanding count reaches the cap and the subscriber
-/// can NEVER receive again — the messages stay lost AND the session is
-/// dead. Releasing them loses nothing further and keeps the session
-/// usable. The caller counts the release so the loss is visible rather
-/// than silent.
-///
-/// Real redelivery would need the delivered envelope (or a durable
-/// pointer to it) retained per inflight slot, which no slot carries.
-pub fn release_sub_inflight(s: &mut Sessions, si: usize, direction: u8) -> u32 {
+/// Called when a session is resumed on a new connection. What it is owed,
+/// the delivery ledger has, and goes out again under its packet id
+/// (MQTT 3.1.1 §4.4). A slot the ledger does not know names a message the
+/// broker can no longer send, and holding it would count it toward the
+/// Receive Maximum until the subscriber could receive nothing at all.
+pub fn release_sub_inflight(s: &mut Sessions, si: usize, direction: u8, owed: &[u16]) -> u32 {
     if si >= MAX_SESSIONS {
         return 0;
     }
-    let mut n = 0u32;
-    for ii in 0..MAX_INFLIGHT_PER_SESSION {
-        let e = &mut s.slots[si].inflight[ii];
-        if e.active == 1 && e.direction == direction {
+    let (mut released, mut kept) = (0u32, 0u32);
+    for e in s.slots[si].inflight.iter_mut() {
+        if e.active == 0 || e.direction != direction {
+            continue;
+        }
+        if owed.contains(&e.packet_id) {
+            kept += 1;
+        } else {
             *e = Inflight::zero();
-            n += 1;
+            released += 1;
         }
     }
-    s.sub_outstanding[si] = 0;
-    n
+    s.sub_outstanding[si] = kept;
+    released
+}
+
+/// The client of the session at `si` is back, and with it what it had in
+/// flight in direction `publish_dir`. A QoS 1 publish is its to send again,
+/// as a new one. A QoS 2 publish keeps its packet id until the PUBREL: one
+/// that applied is answered PUBREC when it comes again, and the answers
+/// due on the connection that is gone are nobody's.
+pub fn resume_publishes(s: &mut Sessions, si: usize, publish_dir: u8) {
+    let Some(x) = s.slots.get_mut(si) else {
+        return;
+    };
+    for e in x.inflight.iter_mut() {
+        if e.active == 0 || e.direction != publish_dir {
+            continue;
+        }
+        if e.qos != 2 {
+            *e = Inflight::zero();
+            continue;
+        }
+        if e.phase == QOS2_PUBREL {
+            e.correlation_id = 0;
+            e.wal_index = 0;
+            e.wal_term = 0;
+        } else if e.session_generation != 0 {
+            e.rec_sent = 1;
+        }
+    }
 }
 
 /// The active flows of the session at `si`'s in-flight table, as the
@@ -1649,17 +2059,13 @@ pub fn gate_flows(
     }
     let mut n = 0;
     for e in s.slots[si].inflight.iter().filter(|e| e.active == 1) {
-        out[n] = gate::GateFlow {
-            publish: e.direction == publish_dir,
-            qos: e.qos,
-            phase: e.phase,
-            rec_sent: e.rec_sent == 1,
-        };
+        out[n] = e.gate_flow(publish_dir);
         n += 1;
     }
     n
 }
 
+/// Find an in-flight QoS packet by id and direction.
 pub fn inflight_find(s: &Sessions, si: usize, packet_id: u16, direction: u8) -> Option<usize> {
     if si >= MAX_SESSIONS {
         return None;

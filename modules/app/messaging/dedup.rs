@@ -47,6 +47,9 @@ struct DedupEntry {
     /// Advances only forwards, so replaying a committed transition
     /// twice is a no-op.
     phase: u8,
+    /// The raft partition that carried the publish, plus one (0 = not
+    /// said).
+    part: u8,
 }
 
 impl DedupEntry {
@@ -60,6 +63,7 @@ impl DedupEntry {
             expiry_ms: 0,
             active: 0,
             phase: wire::DEDUP_PHASE_NONE,
+            part: 0,
         }
     }
 }
@@ -124,17 +128,61 @@ pub fn init(d: &mut Dedup) {
     }
 }
 
-/// MSG_APPLY_RESET_FANOUT: wipe all shards. Snapshots repopulate; until
-/// then the next MSG_DEDUP_CHECK after a reset records the entry fresh.
-pub fn on_reset(d: &mut Dedup) {
-    for shard in 0..SHARD_COUNT {
-        for i in 0..SLOTS_PER_SHARD {
-            d.shards[shard][i] = DedupEntry::zero();
+/// A dedupe entry in a snapshot: `[dedup_key(20)][phase:u8][ttl_ms:u64]`.
+pub const IMAGE_LEN: usize = wire::DEDUP_KEY_LEN + 1 + 8;
+
+/// Drop every entry of `part`: an image of that partition is going in.
+pub fn image_begin(d: &mut Dedup, part: u8) {
+    for e in d.shards.iter_mut().flatten() {
+        if e.active == 1 && e.part == part {
+            *e = DedupEntry::zero();
         }
     }
 }
 
-/// MSG_DEDUP_CHECK: `[dedup_key(20)]` or `[dedup_key(20)][phase:u8]`.
+/// The next live entry of `part` from `*at` on, as an image holds it;
+/// `None` when there are no more. `*at` is left past it.
+pub fn image_next(d: &Dedup, part: u8, at: &mut usize, now: u64) -> Option<[u8; IMAGE_LEN]> {
+    while *at < SHARD_COUNT * SLOTS_PER_SHARD {
+        let e = &d.shards[*at / SLOTS_PER_SHARD][*at % SLOTS_PER_SHARD];
+        *at += 1;
+        if e.active == 1 && e.part == part && e.expiry_ms > now {
+            let mut out = [0u8; IMAGE_LEN];
+            wire::encode_dedup_key(
+                &mut out[..wire::DEDUP_KEY_LEN],
+                e.tenant,
+                e.stream_hash,
+                e.epoch,
+                e.msg_id,
+            );
+            out[wire::DEDUP_KEY_LEN] = e.phase;
+            out[wire::DEDUP_KEY_LEN + 1..].copy_from_slice(&(e.expiry_ms - now).to_le_bytes());
+            return Some(out);
+        }
+    }
+    None
+}
+
+/// Put an entry of `part` back from an image.
+pub fn image_restore(d: &mut Dedup, part: u8, body: &[u8], now: u64) {
+    let Some(b) = body.first_chunk::<IMAGE_LEN>() else {
+        return;
+    };
+    let mut check = [0u8; wire::DEDUP_KEY_LEN + 2];
+    for (c, b) in check.iter_mut().zip(b) {
+        *c = *b;
+    }
+    check[wire::DEDUP_KEY_LEN + 1] = part;
+    let mut ttl = [0u8; 8];
+    for (t, b) in ttl.iter_mut().zip(&b[wire::DEDUP_KEY_LEN + 1..]) {
+        *t = *b;
+    }
+    let expiry = now.saturating_add(u64::from_le_bytes(ttl).min(d.ttl_ms));
+    let _ = file(d, &check, expiry);
+}
+
+/// MSG_DEDUP_CHECK: `[dedup_key(20)]`, then `[phase:u8]`, `[from:u8]` and
+/// `[first:u8]`.
 /// Returns the MSG_DEDUP_RESULT `[dedup_key(20)][duplicate:u8][phase:u8]`
 /// to answer it with ([`write_verdict`]), where `phase` is the entry's
 /// stored QoS 2 state after this check; `None` for a payload too short to
@@ -145,7 +193,18 @@ pub fn on_reset(d: &mut Dedup) {
 /// stored phase backwards, so the apply path may replay a committed
 /// QoS 2 transition on any node without inventing progress. A check
 /// without the field leaves the stored phase as it was.
+///
+/// A packet id is the client's to use again once the message it named is
+/// complete: acknowledged, for QoS 1, or past its PUBREL, for QoS 2. A
+/// check whose publish was sent for the first time (DUP clear) then names
+/// a new message, and takes the entry over.
 pub fn on_check(d: &mut Dedup, payload: &[u8], now: u64) -> Option<[u8; hold::VERDICT_LEN]> {
+    let expiry = now.wrapping_add(d.ttl_ms);
+    file(d, payload, expiry)
+}
+
+/// [`on_check`], a new entry expiring at `expiry_ms`.
+fn file(d: &mut Dedup, payload: &[u8], expiry_ms: u64) -> Option<[u8; hold::VERDICT_LEN]> {
     if payload.len() < wire::DEDUP_KEY_LEN {
         return None;
     }
@@ -207,6 +266,17 @@ pub fn on_check(d: &mut Dedup, payload: &[u8], now: u64) -> Option<[u8; hold::VE
         free_slot = Some(victim);
     }
 
+    if let Some(i) = hit.filter(|_| wire::decode_dedup_first(payload)) {
+        // A QoS 1 publish's entry has no phase; a QoS 2 one's says whether
+        // its PUBREL has committed.
+        let last = d.shards[shard][i].phase;
+        if last == wire::DEDUP_PHASE_NONE || phase_rank(last) > phase_rank(in_phase) {
+            hit = None;
+            duplicate = false;
+            free_slot = Some(i);
+        }
+    }
+
     let mut stored_phase = wire::DEDUP_PHASE_NONE;
     if let Some(i) = hit {
         d.hits = d.hits.wrapping_add(1);
@@ -222,9 +292,10 @@ pub fn on_check(d: &mut Dedup, payload: &[u8], now: u64) -> Option<[u8; hold::VE
             epoch,
             msg_id,
             publish_index: 0,
-            expiry_ms: now.wrapping_add(d.ttl_ms),
+            expiry_ms,
             active: 1,
             phase: in_phase,
+            part: wire::decode_dedup_from(payload),
         };
         d.inserts = d.inserts.wrapping_add(1);
         stored_phase = in_phase;
@@ -356,15 +427,20 @@ pub fn step(d: &mut Dedup, now: u64) {
     }
 }
 
-/// Fill the component's metric payload. Returns the byte count.
-pub fn metrics(d: &Dedup, m: &mut [u8; super::METRIC_BYTES]) -> usize {
-    m[0..4].copy_from_slice(&d.checks.to_le_bytes());
-    m[4..8].copy_from_slice(&d.hits.to_le_bytes());
-    m[8..12].copy_from_slice(&d.inserts.to_le_bytes());
-    m[12..16].copy_from_slice(&d.evicted.to_le_bytes());
-    m[16..24].copy_from_slice(&d.earliest_index.to_le_bytes());
-    m[24..28].copy_from_slice(&d.phase_updates.to_le_bytes());
-    m[28..32].copy_from_slice(&d.phase_unknown.to_le_bytes());
-    m[32..36].copy_from_slice(&d.refused.to_le_bytes());
-    36
+/// How many readings [`samples`] returns.
+pub const METRICS: usize = 7;
+
+/// What this component reports on the telemetry ring. The manifest lists
+/// these names, in this order.
+pub fn samples(d: &Dedup) -> [super::ring_metrics::Sample; METRICS] {
+    use super::ring_metrics;
+    [
+        ring_metrics::counter("dedup_checks", i64::from(d.checks)),
+        ring_metrics::counter("dedup_hits", i64::from(d.hits)),
+        ring_metrics::counter("dedup_inserts", i64::from(d.inserts)),
+        ring_metrics::counter("dedup_evicted", i64::from(d.evicted)),
+        ring_metrics::counter("dedup_phase_updates", i64::from(d.phase_updates)),
+        ring_metrics::counter("dedup_phase_unknown", i64::from(d.phase_unknown)),
+        ring_metrics::counter("dedup_refused", i64::from(d.refused)),
+    ]
 }

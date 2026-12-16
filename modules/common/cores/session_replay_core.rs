@@ -337,6 +337,8 @@ pub struct LedgerEntry {
     /// 1 once a QoS 2 delivery's PUBREL went out: what is owed is the
     /// PUBREL, never the PUBLISH again.
     pub released: u8,
+    /// The raft partition that logged it, plus one (0 = not said).
+    pub raft_part: u8,
     pub body_len: u16,
     pub body: [u8; DELIVER_BODY_MAX],
 }
@@ -352,6 +354,7 @@ impl LedgerEntry {
             qos: 0,
             live: 0,
             released: 0,
+            raft_part: 0,
             body_len: 0,
             body: [0; DELIVER_BODY_MAX],
         }
@@ -424,6 +427,7 @@ impl DeliveryLedger {
         e.qos = d.qos;
         e.live = 1;
         e.released = 0;
+        e.raft_part = 0;
         e.body_len = d.body.len() as u16;
         e.body[..d.body.len()].copy_from_slice(d.body);
         true
@@ -451,6 +455,32 @@ impl DeliveryLedger {
             _ => return false,
         }
         true
+    }
+
+    /// Note that the raft partition tagged `raft_part` logged the delivery
+    /// under `pid`, so an image of that partition holds it.
+    pub fn logged_by(&mut self, tenant: u32, stream: u64, pid: u16, raft_part: u8) {
+        if let Some(i) = self.find(tenant, stream, pid) {
+            self.entries[i].raft_part = raft_part;
+        }
+    }
+
+    /// The oldest delivery logged after `after` by the raft partition
+    /// tagged `raft_part`.
+    pub fn image_next(&self, raft_part: u8, after: u64) -> Option<&LedgerEntry> {
+        self.entries
+            .iter()
+            .filter(|e| e.live != 0 && e.raft_part == raft_part && e.seq > after)
+            .min_by_key(|e| e.seq)
+    }
+
+    /// Forget every delivery the raft partition tagged `raft_part` logged.
+    pub fn image_begin(&mut self, raft_part: u8) {
+        for e in self.entries.iter_mut() {
+            if e.live != 0 && e.raft_part == raft_part {
+                e.live = 0;
+            }
+        }
     }
 
     /// Forget every delivery the session owes: a clean start, or the

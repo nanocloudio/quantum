@@ -216,9 +216,11 @@ Two deletion policies run over the log, and unlike Kafka they are
 independent rather than alternatives: **time retention**
 (`kafka_retention_ms`) and **key compaction** (`kafka_compact`). Both
 default to off, because a config upgrade must not start deleting data
-under a running broker. With both off, the ring evicts its oldest
-entries when it fills. There is no per-topic policy surface yet; both
-switches are broker-wide.
+under a running broker. With time retention off the floor never moves, so
+the log keeps every record and grows until it is turned on. The ring in
+memory evicts its oldest entries when it fills, whatever the policy. There is no per-topic policy surface yet; both
+switches are broker-wide. Neither touches an AMQP queue, whose messages
+stay until they are consumed.
 
 ## Placement and dirty epoch
 

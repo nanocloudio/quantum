@@ -1,22 +1,23 @@
-//! `quantum-scrape` — bracketed `/metrics` scrape → JSON baseline record.
+//! `quantum-scrape` — two scrapes of `fluxor-collect` → a JSON baseline record.
 //!
 //! A checked-in, dependency-free runner, so baselines are reproducible and
-//! cross-project comparable. It scrapes the binary `/metrics` export at
+//! cross-project comparable. The node exports its telemetry ring to
+//! `fluxor-collect`, which serves it as Prometheus text; this reads that at
 //! window start and end, computes counter deltas + final gauges, and writes
-//! a JSON record carrying full provenance: git SHA, config hash, target,
-//! run id, and workload parameters.
+//! a JSON record carrying the provenance a baseline has to be read against:
+//! git SHA, config hash, target, run id, and workload parameters.
 //!
 //! Usage:
-//!   quantum-scrape --host <dut-ip>:19090 --window 12 \
-//!       --config examples/rig/pi5_consensus_bench.yaml --target pi5 \
-//!       --label l2-consensus --workload "offered=2000,batch=2" \
-//!       --out tests/hardware/baselines/l2-consensus-$(date +%Y%m%d).json
+//!   quantum-scrape --host 127.0.0.1:9464 --window 12 \
+//!       --config examples/rig/pi5_kafka_bench.yaml --target pi5 \
+//!       --label kafka-produce --workload "conns=64,acks=all" \
+//!       --out tests/hardware/baselines/kafka-produce-$(date +%Y%m%d).json
 //!
 //! Any unknown/missing flag prints usage. `--out -` writes JSON to stdout.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use quantum_bench::{fnv1a64, http_get, json_str, parse_export, JsonObj, Snapshot, KIND_COUNTER};
+use quantum_bench::{fnv1a64, http_get, json_str, JsonObj, Snapshot};
 
 struct Args {
     host: String,
@@ -75,13 +76,9 @@ fn parse_args() -> Args {
 }
 
 fn git_sha() -> String {
-    std::process::Command::new("git")
-        .args(["rev-parse", "--short=12", "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_else(|| "unknown".to_string())
+    // Keep the benchmark tool independent of repository state. CI/release
+    // automation can inject provenance without the runner invoking Git.
+    std::env::var("BUILD_GIT_SHA").unwrap_or_else(|_| "unknown".to_string())
 }
 
 fn now_unix() -> u64 {
@@ -91,18 +88,19 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-fn scrape(host: &str, path: &str) -> Snapshot {
-    match http_get(host, path, Duration::from_secs(5)) {
-        Ok(body) => match parse_export(&body) {
-            Ok(samples) => Snapshot::from_samples(&samples),
-            Err(e) => {
-                eprintln!("[scrape] parse error: {e}");
-                Snapshot::default()
-            }
-        },
+/// A failed scrape is a hard error: substituting an empty snapshot would turn
+/// the window deltas into full lifetime counters while still exiting 0,
+/// silently poisoning the baseline record.
+fn scrape(host: &str, path: &str, which: &str) -> Snapshot {
+    let body = http_get(host, path, Duration::from_secs(5)).unwrap_or_else(|e| {
+        eprintln!("[scrape] {which} scrape http error: {e}");
+        std::process::exit(1);
+    });
+    match Snapshot::parse(&String::from_utf8_lossy(&body)) {
+        Ok(snapshot) => snapshot,
         Err(e) => {
-            eprintln!("[scrape] http error: {e}");
-            Snapshot::default()
+            eprintln!("[scrape] {which} scrape parse error: {e}");
+            std::process::exit(1);
         }
     }
 }
@@ -118,43 +116,43 @@ fn main() {
         .unwrap_or_else(|| "none".to_string());
 
     eprintln!("[scrape] start window: {} ({}s)", a.host, a.window_secs);
-    let start = scrape(&a.host, &a.path);
+    let start = scrape(&a.host, &a.path, "start");
+    // Emitted as `elapsed_secs`: the real inter-sample interval is the sleep
+    // plus the end scrape's HTTP round-trip, so downstream rate math must
+    // divide the deltas by this, not by the nominal `window_secs`.
+    let window_start = Instant::now();
     std::thread::sleep(Duration::from_secs(a.window_secs));
-    let end = scrape(&a.host, &a.path);
+    let end = scrape(&a.host, &a.path, "end");
+    let elapsed_secs = window_start.elapsed().as_secs_f64();
     eprintln!(
         "[scrape] end window: {} start-records, {} end-records",
-        start.by_key.len(),
-        end.by_key.len()
+        start.by_series.len(),
+        end.by_series.len()
     );
 
-    // Per-metric records: counters as deltas, gauges/histograms as final value.
-    let mut metric_objs: Vec<String> = Vec::new();
-    let mut keys: Vec<_> = end.by_key.keys().copied().collect();
-    keys.sort_unstable();
-    for k in keys {
-        let s = end.by_key[&k];
-        let (mid, pid, met) = k;
-        let delta = if s.kind == KIND_COUNTER {
-            end.counter_delta(&start, k)
-        } else {
-            s.value
-        };
-        metric_objs.push(
+    // Totals as how far they moved in the window, levels as they ended.
+    let metric_objs: Vec<String> = end
+        .by_series
+        .iter()
+        .map(|(series, &(kind, value))| {
+            let moved = if kind.is_total() {
+                end.delta(&start, series)
+            } else {
+                value
+            };
             JsonObj::new()
-                .num("module_id", mid)
-                .num("partition_id", pid)
-                .num("metric_id", met)
-                .num("kind", s.kind)
-                .num("start", start.get(k).unwrap_or(0))
-                .num("end", s.value)
-                .num("delta_or_value", delta)
-                .render(),
-        );
-    }
+                .str("series", series)
+                .str("kind", kind.name())
+                .num("start", start.get(series).unwrap_or(0))
+                .num("end", value)
+                .num("delta_or_value", moved)
+                .render()
+        })
+        .collect();
     let metrics_arr = format!("[{}]", metric_objs.join(","));
 
     let record = JsonObj::new()
-        .str("schema", "quantum-bench/1")
+        .str("schema", "quantum-bench/2")
         .str("label", &a.label)
         .str("target", &a.target)
         .str("host", &a.host)
@@ -163,9 +161,10 @@ fn main() {
         .str("config_hash", &config_hash)
         .num("run_id_unix", now_unix())
         .num("window_secs", a.window_secs)
+        .num("elapsed_secs", format!("{elapsed_secs:.3}"))
         .str("workload", &a.workload)
-        .num("start_record_count", start.by_key.len())
-        .num("end_record_count", end.by_key.len())
+        .num("start_record_count", start.by_series.len())
+        .num("end_record_count", end.by_series.len())
         .raw("metrics", metrics_arr)
         .render();
 

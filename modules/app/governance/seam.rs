@@ -7,9 +7,8 @@
 //! frames, never a torn two-part write). The dispatch table drains it
 //! each step at the consuming component's original per-step bound.
 //!
-//! `tenants` and `dr` produce audit events and metric samples this way;
-//! `audit` and `telemetry` consume them through the same
-//! message-shaped entry points the ports fed. Replacing a
+//! `tenants` and `dr` produce audit events this way; `audit` consumes them
+//! through the same message-shaped entry point its port feeds. Replacing a
 //! `ring.push(MSG_AUDIT_EVENT, &ev)` with a `channel_write_msg` to an
 //! `out_audit` port lifts either component back out unchanged.
 

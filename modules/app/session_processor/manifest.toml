@@ -61,6 +61,7 @@ features = ["mqtt", "amqp"]
 #   [10] front_in        — session envelopes from the in-graph front
 #   [11] codec2_in       — session envelopes from the second anchor
 #   [12] ctrl2_in        — SessionCtrlV1 commands from the second anchor
+#   [13] snapshot_ctl    — capture requests and images from `durability`
 #
 # Outputs (16, the limit):
 #   [0] proposals         — untagged proposals to consensus (CONNECT/DISCONNECT/etc)
@@ -69,16 +70,16 @@ features = ["mqtt", "amqp"]
 #   [3] messaging_out     — dedup check + offline enqueue + retained write + group op + txn op
 #   [4] forward_out       — inflight register + lag signal to `flow`
 #   [5] audit_out         — audit events
-#   [6] metrics_out       — metrics
-#   [7] proposals_tagged  — tagged proposals (correlation_id-prefixed) for QoS 1+ PUBLISH
-#   [8] wal_request       — cold-read request for a Kafka Fetch
-#   [9] retention_floor   — lowest raft index this broker still needs
-#   [10] cp_out           — committed entries belonging to the control plane
-#   [11] ctrl_out         — SessionCtrlV1 replies + export frames to the anchor
-#   [12] front_out        — responses to the in-graph front's sessions
-#   [13] site_out         — QSS1 site records for the cross-site carrier
-#   [14] codec2_out       — responses to the second anchor's sessions
-#   [15] ctrl2_out        — SessionCtrlV1 replies + export frames to the second anchor
+#   [6] proposals_tagged  — tagged proposals (correlation_id-prefixed) for QoS 1+ PUBLISH
+#   [7] wal_request       — cold-read request for a Kafka Fetch
+#   [8] retention_floor   — lowest raft index still needed; installs acknowledged
+#   [9] cp_out           — committed entries belonging to the control plane
+#   [10] ctrl_out         — SessionCtrlV1 replies + export frames to the anchor
+#   [11] front_out        — responses to the in-graph front's sessions
+#   [12] site_out         — QSS1 site records for the cross-site carrier
+#   [13] codec2_out       — responses to the second anchor's sessions
+#   [14] ctrl2_out        — SessionCtrlV1 replies + export frames to the second anchor
+#   [15] snapshot_export  — captures of this state, for `durability`
 
 [[ports]]
 name = "codec_in"
@@ -162,28 +163,35 @@ direction = "output"
 content_type = "OctetStream"
 
 [[ports]]
-name = "metrics_out"
-direction = "output"
-content_type = "OctetStream"
-
-[[ports]]
 name = "proposals_tagged"
 direction = "output"
 content_type = "OctetStream"
 
 [observability]
+# On the kernel telemetry ring: an id is a position in this list, which is
+# each component's `samples()` in turn. `tests/harness/tests/ring_manifest.rs`
+# holds the two to each other.
 metrics = [
-    "bytes_in",
-    "bytes_out",
+    # sessions, flows and the apply path
+    "sessions",
     "connects",
     "disconnects",
-    "publishes_applied",
-    "sessions_active",
+    "publishes",
+    "entries_applied",
+    "proposals_emitted",
+    "acks_emitted",
+    "qos2_rec",
+    "qos2_rel",
+    "qos2_comp",
     "apply_output_stalls",
     "acks_stale_epoch",
     "correlations_overdue",
+    "proposals_refused",
     "acks_superseded",
     "applied_notice_drops",
+    # Kafka idempotent producers
+    "kafka_idem_duplicates",
+    "kafka_idem_rejected",
 ]
 
 # Cold-read path for Kafka Fetch. A consumer whose offset has aged out
@@ -210,6 +218,9 @@ content_type = "OctetStream"
 # can retire segments a consumer inside its retention window can still
 # ask for, and the cold-read path then has nothing to read.
 #
+# It also says when an image is in (`MSG_APP_SNAPSHOT_INSTALLED`), so a graph
+# with the snapshot ports wires it to `durability.app_install_ack` too; each
+# reader skips the other's records.
 [[ports]]
 name = "retention_floor"
 direction = "output"
@@ -313,3 +324,27 @@ direction = "output"
 content_type = "OctetStream"
 buffer_size = 32768
 max_record = 1027
+
+# Snapshots, one image per raft partition (docs/architecture/apply_path.md
+# §Snapshots). Declared last: the port index is the ABI (in[13], out[15]).
+# Unwired, the log is never trimmed.
+#
+# `snapshot_ctl` is `durability.app_snapshot_ctl`: requests to capture a
+# partition's state, and the images that replace it. `snapshot_export`
+# answers the requests, to `durability.app_snapshot_body`, and
+# `retention_floor` says an image is in. Leave both unwired with
+# `co_located_workers`, where neither worker holds the whole state.
+[[ports]]
+name = "snapshot_ctl"
+direction = "input"
+content_type = "OctetStream"
+buffer_size = 32768
+max_record = 4129
+
+[[ports]]
+name = "snapshot_export"
+direction = "output"
+content_type = "OctetStream"
+buffer_size = 32768
+max_record = 4129
+

@@ -86,7 +86,7 @@ modules:
   - name: messaging
 
   # Diagnostic/admin HTTP surface (wave). Optional: a headless
-  # broker omits this module and its four edges entirely.
+  # broker omits this module and its edges entirely.
   - name: http
     variant: app
     port: 19090
@@ -96,147 +96,80 @@ modules:
         app: true
 
 wiring:
-  # Transport: linux_net <-> peer_router. Client-path channels are
-  # raised from the 8 KiB default so bursts of simultaneous
-  # CONNECTs/PUBLISHes are not dropped at the channel layer.
-  - from: linux_net.net_out
-    to: peer_router.net_in
-    buffer_bytes: 65536
-  - from: peer_router.net_out
-    to: linux_net.net_in
-    buffer_bytes: 65536
+  # Transport: linux_net <-> peer_router <-> the protocol codecs. Client-path
+  # channels are raised from the 8 KiB default so a burst of CONNECTs or
+  # PUBLISHes is not refused at the channel.
+  - { from: linux_net.net_out, to: peer_router.net_in, buffer_bytes: 65536 }
+  - { from: peer_router.net_out, to: linux_net.net_in, buffer_bytes: 65536 }
+  - { from: peer_router.cleartext, to: protocol.raw_in, buffer_bytes: 65536 }
+  - { from: peer_router.peer_rx, to: consensus.ack, buffer_bytes: 65536 }
+  - { from: protocol.frames_out, to: peer_router.client_resp, buffer_bytes: 65536 }
+  - { from: protocol.proposals_out, to: session_processor.codec_in, buffer_bytes: 65536 }
+  - { from: session_processor.codec_out, to: protocol.responses_in, buffer_bytes: 65536 }
 
-  # Client path: peer_router -> protocol codecs
-  - from: peer_router.cleartext
-    to: protocol.raw_in
-    buffer_bytes: 65536
-  - from: peer_router.peer_rx
-    to: consensus.ack
+  # The admin surface: http asks operations each request as an exchange.
+  - { from: linux_net.net_out, to: http.net_in }
+  - { from: http.net_out, to: linux_net.net_in }
+  - { from: http.request_out, to: operations.request_in }
+  - { from: operations.response_out, to: http.response_in }
+  - { from: consensus.partition_state, to: operations.partition_state }
 
-  # Diagnostic/admin HTTP surface: wave http shares the linux_net
-  # instance (its own port via CMD_BIND) and asks operations each
-  # request as an exchange: http is the requester, operations the
-  # provider.
-  - from: linux_net.net_out
-    to: http.net_in
-  - from: http.net_out
-    to: linux_net.net_in
-  - from: http.request_out
-    to: operations.request_in
-  - from: operations.response_out
-    to: http.response_in
+  # Proposals. Both paths go through partition_router, which names the
+  # partition; the tagged one is for operations that await an answer.
+  - { from: session_processor.proposals, to: partition_router.proposals }
+  - { from: partition_router.proposals_p0, to: consensus.proposals_partitioned, buffer_bytes: 65536 }
+  - { from: session_processor.proposals_tagged, to: partition_router.proposals_tagged }
+  - { from: partition_router.proposals_tagged_p0, to: consensus.proposals_partitioned_tagged, buffer_bytes: 65536 }
+  - { from: consensus.proposal_assigned, to: session_processor.assigned_in }
 
-  # Client responses fan in at the transport
-  - from: protocol.frames_out
-    to: peer_router.client_resp
-    buffer_bytes: 65536
+  # Raft's own traffic.
+  - { from: consensus.net_out, to: peer_router.peer_tx, buffer_bytes: 65536 }
+  - { from: consensus.rpc_out, to: peer_router.peer_tx, buffer_bytes: 65536 }
 
-  # Codec <-> session_processor
-  - from: protocol.proposals_out
-    to: session_processor.codec_in
-    buffer_bytes: 65536
-  - from: session_processor.codec_out
-    to: protocol.responses_in
-    buffer_bytes: 65536
+  # The log. `rate` gives the writer a byte budget a step, so one fsync
+  # covers every entry waiting.
+  - { from: consensus.log_append, to: durability.entries, rate: transaction }
+  - { from: consensus.log_maintenance, to: durability.compact_before, rate: transaction }
+  - { from: consensus.entry_request, to: durability.entry_request, buffer_bytes: 8192 }
+  - { from: durability.entry_reply, to: consensus.entry_reply }
+  - { from: durability.replay_complete, to: consensus.wal_replay_complete, rate: transaction }
+  - { from: durability.flushed, to: consensus.wal_flushed }
+  - { from: consensus.cross_durability_ack, to: durability.ack }
+  - { from: durability.quorum_durable, to: consensus.durable }
+  - { from: consensus.durable_horizon, to: flow.durability_in }
 
-  # session_processor -> Raft. The untagged path flows through
-  # partition_router; the tagged path (QoS 1+ PUBLISH) carries the
-  # partition id end-to-end and goes to consensus directly.
-  - from: session_processor.proposals
-    to: partition_router.proposals
-  - from: partition_router.proposals_p0
-    to: consensus.proposals_partitioned
-  - from: session_processor.proposals_tagged
-    to: consensus.proposals_tagged
-  - from: consensus.proposal_assigned
-    to: session_processor.assigned_in
+  # Snapshots. The last edge starts log trimming; the three before it carry
+  # the broker's state, which trimming would otherwise lose.
+  - { from: durability.app_snapshot_ctl, to: session_processor.snapshot_ctl }
+  - { from: session_processor.snapshot_export, to: durability.app_snapshot_body }
+  - { from: session_processor.retention_floor, to: durability.app_install_ack }
+  - { from: durability.installed_local, to: consensus.snapshot_installed }
 
-  - from: consensus.net_out
-    to: peer_router.peer_tx
-  - from: consensus.rpc_out
-    to: peer_router.peer_tx
+  # Kafka reads older records from the log: what it still needs, and the reads.
+  - { from: session_processor.retention_floor, to: durability.retention_floor }
+  - { from: session_processor.wal_request, to: durability.cold_read }
+  - { from: durability.cold_read_reply, to: session_processor.wal_reply, buffer_bytes: 8192 }
 
-  # Persistence. The durability edge is rate-classed so the WAL entry
-  # pump receives a real per-step byte grant and batches records.
-  - from: consensus.log_append
-    to: durability.entries
-    rate: transaction
-  - from: consensus.entry_request
-    to: durability.entry_request
-    buffer_bytes: 8192
-  - from: durability.entry_reply
-    to: consensus.entry_reply
-    buffer_bytes: 8192
-  # Boot handoff: Raft resumes at the WAL replay high-water mark
-  # before intake opens.
-  - from: durability.replay_complete
-    to: consensus.wal_replay_complete
-    rate: transaction
-  # Leader self-durability: Raft learns its own WAL flush progress
-  # directly rather than waiting on the heartbeat round.
-  - from: durability.flushed
-    to: consensus.wal_flushed
-  - from: consensus.cross_durability_ack
-    to: durability.ack
-  - from: durability.quorum_durable
-    to: consensus.durable
+  # Committed entries, and the horizon acknowledgements wait for.
+  - { from: consensus.committed_entries, to: session_processor.committed_in }
+  - { from: session_processor.forward_out, to: flow.forward_in }
+  - { from: flow.ack_out, to: session_processor.ack_in }
 
-  # Commit -> apply -> session_processor
-  - from: consensus.applied
-    to: session_processor.committed_in
-  - from: consensus.committed_entries
-    to: session_processor.committed_in
+  # Admission credits and flow control.
+  - { from: admission.credits, to: gateway.credit_supply }
+  - { from: admission.credits, to: session_processor.flow_in }
+  - { from: consensus.lag_signal, to: admission.lag }
+  - { from: gateway.rejected, to: flow.rejected_in }
+  - { from: flow.flow_out, to: session_processor.flow_in }
+  - { from: control_plane.proof, to: admission.proof }
+  - { from: admission.cache_state, to: consensus.cp_state }
+  - { from: admission.strict_fallback, to: consensus.cp_state }
 
-  # Flow composite: ack / backpressure / prefetch. The ack component
-  # reads the COMMIT horizon (not the ledger's quorum-durable proof).
-  - from: consensus.durable_horizon
-    to: flow.durability_in
-  - from: session_processor.forward_out
-    to: flow.forward_in
-  - from: flow.ack_out
-    to: session_processor.ack_in
-
-  # Admission credits + flow inputs
-  - from: admission.credits
-    to: gateway.credit_supply
-  - from: admission.credits
-    to: session_processor.flow_in
-  - from: consensus.lag_signal
-    to: admission.lag
-  - from: gateway.rejected
-    to: flow.rejected_in
-  - from: flow.flow_out
-    to: session_processor.flow_in
-
-  # Topic engine
-  - from: session_processor.topic_out
-    to: topic_engine.op_in
-  - from: topic_engine.deliver_out
-    to: session_processor.deliver_in
-
-  # Messaging composite: dedup / offline / retained
-  - from: session_processor.messaging_out
-    to: messaging.op_in
-  - from: messaging.result_out
-    to: session_processor.messaging_in
-
-  # Control plane
-  - from: control_plane.proof
-    to: admission.proof
-  - from: admission.cache_state
-    to: consensus.cp_state
-  - from: admission.strict_fallback
-    to: consensus.cp_state
-
-  # Metrics fan-in
-  - from: consensus.metrics
-    to: operations.ingest
-  - from: durability.metrics
-    to: operations.ingest
-  - from: admission.metrics
-    to: operations.ingest
-  - from: session_processor.metrics_out
-    to: operations.ingest
+  # Topics, retained messages, deduplication and queued deliveries.
+  - { from: session_processor.topic_out, to: topic_engine.op_in }
+  - { from: topic_engine.deliver_out, to: session_processor.deliver_in }
+  - { from: session_processor.messaging_out, to: messaging.op_in }
+  - { from: messaging.result_out, to: session_processor.messaging_in }
 EOF
 ```
 
@@ -244,9 +177,9 @@ EOF
 packs the module table, and executes `fluxor-linux` in the
 foreground; logs go to stderr. The MQTT listener is
 `peer_router`'s `listen_port` (default 9090, bound on all
-interfaces). WAL segments land under `wal/`, Raft metadata under
-`raft/`, and snapshot state under `data/` in the working directory;
-all three are recreated on demand.
+interfaces). WAL segments and snapshots land under `wal/` and Raft
+metadata under `raft/` in the working directory; both are created on
+demand.
 
 ## Smoke checks
 
@@ -279,17 +212,19 @@ retained store replayed the payload to the new subscriber.
 curl -s http://127.0.0.1:19090/readyz
 ```
 
-`/readyz` answers 200 once WAL replay has completed (503 before
-that), with the readiness byte as its body; `/why` explains a
-non-ready state and `/metrics` returns the current id-interned
-metrics export.
+`/readyz` answers 200 once the partitions this node hosts can serve
+(503 before that), with the readiness byte as its body; `/why`
+explains a non-ready state and `/status` prints a line per partition.
+Metrics are not served here: they leave through the telemetry ring
+([observability](../architecture/observability.md)).
 
 ## Stopping
 
 `Ctrl+C` in the `fluxor run` terminal stops the runtime. State under
-`wal/`, `raft/`, and `data/` persists; the next run replays the WAL
-and recovers durable state (retained messages, persistent sessions).
-Delete all three directories for a fresh start.
+`wal/` and `raft/` persists; the next run loads the last snapshot and
+replays the WAL after it, which brings back retained messages,
+persistent sessions and logs. Delete both directories for a fresh
+start.
 
 ## Beyond one node
 

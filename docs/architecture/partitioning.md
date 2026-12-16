@@ -242,7 +242,7 @@ protocol rather than proxied:
   (fenced, or our view is behind), which the client retries. Inventing
   a redirect for a protocol that has one would only pin the client to
   the wrong broker.
-- **MQTT** is placed at CONNECT, before the optimistic CONNACK: a
+- **MQTT** is placed at CONNECT, before it is proposed: a
   connection whose session state belongs to another PRG is answered
   `0x9D` "Server moved" (`0x9C` "Use another server" while fenced), or
   CONNACK `0x03` on 3.1.1, the only refusal that version can express.

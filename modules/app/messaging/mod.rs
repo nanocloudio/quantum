@@ -11,6 +11,9 @@
 //!   - [`retained`] — MQTT retained-message store, wildcard-matched on
 //!     SUBSCRIBE.
 //!
+//! Every entry names the raft partition that carried it, which is how that
+//! partition's snapshots find it.
+//!
 //! The components share no state and exchange no messages: each serves a
 //! request/response pair on behalf of the session state machine. What
 //! they share is the request bus — `op_in` carries all five operation
@@ -35,9 +38,12 @@
 //! on the ring for the next step, and the drain stops so ordering within
 //! a type is preserved.
 //!
-//!   1. MSG_APPLY_RESET_FANOUT → `dedup::on_reset`, `offline::on_reset` and
-//!      `retained::on_reset`. Unbudgeted: a reset is a control frame that
-//!      all three components must observe.
+//!   1. MSG_SNAP_MARK          → all three. An image of a raft partition
+//!      going in drops what came from it, and MSG_SNAP_RECORD puts back
+//!      what the image holds (a retained message comes as an ordinary
+//!      MSG_RETAINED_WRITE). A capture's mark starts an export: every
+//!      entry of the partition as MSG_SNAP_RECORD on the bus the mark came
+//!      on, which is not read again until MSG_SNAP_END has gone.
 //!   2. MSG_DEDUP_CHECK        → `dedup::on_check`      (≤16/step,
 //!      shared with MSG_DEDUP_FORGET → `dedup::on_forget`)
 //!   3. MSG_OFFLINE_ENQUEUE    → `offline::on_enqueue`  (≤8/step)
@@ -47,8 +53,7 @@
 //!   7. `dedup::step`   — periodic expiry sweep.
 //!   8. `offline::step` — periodic expiry sweep + retention floor.
 //!      `retained` has no periodic work.
-//!   9. Metrics emission, one component-tagged frame per component,
-//!      once per [`METRICS_INTERVAL_MS`].
+//!   9. Metrics on the kernel's telemetry ring, while something reads it.
 //!
 //! Any other frame type on the bus is ignored — `op_in` is a shared bus
 //! and carries traffic addressed to other consumers.
@@ -77,6 +82,8 @@ use fluxor_abi as abi;
 
 use fluxor_rt::*;
 
+#[path = "../../../target/fluxor/clustor-common/ring_metrics.rs"]
+pub mod ring_metrics;
 #[path = "../../common/wire.rs"]
 pub mod wire;
 
@@ -88,6 +95,10 @@ mod retained;
 #[path = "../../common/cores/messaging_hold_core.rs"]
 pub mod hold;
 
+/// The snapshot image's record kinds.
+#[path = "../../common/cores/snapshot_image_core.rs"]
+pub mod image;
+
 /// Placement: shared with `session_processor` and `topic_engine` so all
 /// three resolve a shard to the same owner.
 #[path = "../../common/cores/edge_routing_core.rs"]
@@ -98,23 +109,43 @@ pub mod edge;
 /// component at its bound without one type starving another.
 const OP_BUDGET: u8 = 44;
 
-/// Largest record the bus carries: a retained write of a max-length
-/// topic and payload, plus its fixed header.
-const READ_BUF: usize = 23 + 256 + 1024;
+/// Largest record the bus carries: the largest delivery envelope, as a
+/// snapshot record holds it. A retained write is smaller.
+const READ_BUF: usize = 2 + offline::IMAGE_HDR + offline::MAX_ENVELOPE;
+const _: () = assert!(READ_BUF > 24 + 256 + 1024 && READ_BUF >= 6 + offline::MAX_ENVELOPE);
 
-/// Component identity stamped into the metric envelope's `metric_id`
-/// field so governance's telemetry keys per component rather than by payload
-/// hash (standards `fluxor-modules.md` §8 rule 8).
-const METRIC_ID_DEDUP: u8 = 0x01;
-const METRIC_ID_OFFLINE: u8 = 0x02;
-const METRIC_ID_RETAINED: u8 = 0x03;
+/// What a capture's export still has to send.
+#[derive(Clone, Copy)]
+struct Export {
+    /// The partition, plus one; 0 when no export is under way.
+    part: u8,
+    /// The bus its mark came on, which its records go back on.
+    bus: usize,
+    stage: Stage,
+    at: usize,
+    after: u64,
+    /// A record in `export_buf` the edge had no room for.
+    held: usize,
+}
 
-/// Telemetry cadence, matched to governance's telemetry rollup interval so
-/// each component contributes exactly one sample per rollup window.
-const METRICS_INTERVAL_MS: u64 = 10_000;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Retained,
+    Dedup,
+    Offline,
+    End,
+}
 
-/// Metric payload capacity every component in this module writes into.
-const METRIC_BYTES: usize = 36;
+impl Export {
+    const NONE: Self = Self {
+        part: 0,
+        bus: 0,
+        stage: Stage::Retained,
+        at: 0,
+        after: 0,
+        held: 0,
+    };
+}
 
 #[repr(C)]
 struct ModuleState {
@@ -127,8 +158,7 @@ struct ModuleState {
     in_op2: i32,
     out_result: i32,
     out_result2: i32,
-    out_metrics: i32,
-    last_metrics_ms: u64,
+    ring: ring_metrics::RingClock,
 
     dedup: dedup::Dedup,
     offline: offline::Offline,
@@ -136,6 +166,9 @@ struct ModuleState {
     /// Per bus (worker 0's, worker 1's), the answer its result edge had
     /// no room for: written on before the bus is read again.
     holds: [hold::BusHold; 2],
+
+    export: Export,
+    export_buf: [u8; READ_BUF],
 
     /// Placement, learned over the op bus from `session_processor`.
     view: edge::EdgeMap,
@@ -187,12 +220,11 @@ pub unsafe extern "C" fn module_new(
         let sys = &*(syscalls as *const SyscallTable);
         s.syscalls = sys;
         s.in_op = in_chan;
-        s.out_metrics = dev_channel_port(sys, 1, 1);
         // Declared last in the manifest: in[1] / out[2].
         s.in_op2 = dev_channel_port(sys, 0, 1);
         s.out_result = out_chan;
-        s.out_result2 = dev_channel_port(sys, 1, 2);
-        s.last_metrics_ms = 0;
+        s.out_result2 = dev_channel_port(sys, 1, 1);
+        s.ring = ring_metrics::RingClock::new();
 
         dedup::init(&mut s.dedup);
         offline::init(&mut s.offline);
@@ -204,6 +236,7 @@ pub unsafe extern "C" fn module_new(
         s.retained_released = 0;
         s.offline_released = 0;
         s.holds = [hold::BusHold::new(); 2];
+        s.export = Export::NONE;
 
         // All three components reply on out[0]; the consumer demuxes by
         // frame type exactly as it did across the three separate edges.
@@ -215,35 +248,6 @@ pub unsafe extern "C" fn module_new(
         dev_log(sys, 3, b"[ofl] init".as_ptr(), 10);
         dev_log(sys, 3, b"[ret] init".as_ptr(), 10);
         0
-    }
-}
-
-/// Emit one component's metrics under the dimensional envelope
-/// `[dim_flag=1][tenant:u32][protocol:u8][prg:u16][metric_id][payload]`.
-///
-/// # Safety
-///
-/// `sys` must point at a live kernel syscall table.
-unsafe fn emit_metrics(sys: &SyscallTable, chan: i32, metric_id: u8, payload: &[u8]) {
-    if chan < 0 {
-        return;
-    }
-    let mut env = [0u8; 9 + METRIC_BYTES];
-    env[0] = 1; // dimensional
-                // tenant/protocol/prg are unset here: these are node-scoped component
-                // counters, not per-tenant series.
-    env[8] = metric_id;
-    let total = 9 + payload.len();
-    if total > env.len() {
-        return;
-    }
-    env[9..total].copy_from_slice(payload);
-    // SAFETY: caller guarantees `sys` is live.
-    unsafe {
-        let poll = (sys.channel_poll)(chan, 0x02);
-        if poll > 0 && (poll as u32 & 0x02) != 0 {
-            wire::channel_write_msg(sys, chan, wire::MSG_METRICS, &env[..total]);
-        }
     }
 }
 
@@ -293,6 +297,75 @@ impl hold::Replies for BusOut<'_> {
                 && wire::channel_write_msg(self.sys, self.out, mt, &p) > 0
         }
     }
+}
+
+/// Send on what the export under way still owes, as far as `out` takes it.
+/// `true` once its end has gone, or with none under way.
+///
+/// # Safety
+/// `sys` must point at a live kernel syscall table.
+unsafe fn export(s: &mut ModuleState, sys: &SyscallTable, out: i32, now: u64) -> bool {
+    let x = &mut s.export;
+    while x.part != 0 {
+        if x.held == 0 {
+            let (kind, body) = match s.export_buf.split_first_mut() {
+                Some(v) => v,
+                None => return true,
+            };
+            let n = match x.stage {
+                Stage::Retained => {
+                    *kind = image::IMG_RETAINED;
+                    retained::image_next(&s.retained, x.part, &mut x.at, body)
+                }
+                Stage::Dedup => {
+                    *kind = image::IMG_DEDUP;
+                    dedup::image_next(&s.dedup, x.part, &mut x.at, now).map(|r| {
+                        for (d, b) in body.iter_mut().zip(&r) {
+                            *d = *b;
+                        }
+                        r.len()
+                    })
+                }
+                Stage::Offline => {
+                    *kind = image::IMG_OFFLINE;
+                    offline::image_next(&s.offline, x.part, &mut x.after, now, body)
+                }
+                Stage::End => None,
+            };
+            match (n, x.stage) {
+                (Some(n), _) => x.held = 1 + n,
+                (None, Stage::Retained) => {
+                    x.stage = Stage::Dedup;
+                    x.at = 0;
+                    continue;
+                }
+                (None, Stage::Dedup) => {
+                    x.stage = Stage::Offline;
+                    continue;
+                }
+                (None, Stage::Offline) => {
+                    x.stage = Stage::End;
+                    continue;
+                }
+                (None, Stage::End) => {
+                    let end = [x.part - 1];
+                    // SAFETY: caller guarantees `sys` is live.
+                    if unsafe { wire::channel_write_msg(sys, out, wire::MSG_SNAP_END, &end) } <= 0 {
+                        return false;
+                    }
+                    *x = Export::NONE;
+                    return true;
+                }
+            }
+        }
+        let rec = s.export_buf.get(..x.held).unwrap_or(&[]);
+        // SAFETY: as above.
+        if unsafe { wire::channel_write_msg(sys, out, wire::MSG_SNAP_RECORD, rec) } <= 0 {
+            return false;
+        }
+        x.held = 0;
+    }
+    true
 }
 
 /// PIC module ABI entry: run one scheduler step against this instance.
@@ -356,6 +429,9 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             if !s.holds[bus].resume(&mut out) {
                 continue;
             }
+            if s.export.part != 0 && s.export.bus == bus && !export(s, sys, out_chan, now) {
+                continue;
+            }
             for _ in 0..OP_BUDGET {
                 // Every budget decision precedes consumption. A record's
                 // type is not known until it is read, so once ANY
@@ -385,10 +461,42 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 worked += 1;
                 let mut owed = hold::Owed::None;
                 match mt {
-                    wire::MSG_APPLY_RESET_FANOUT => {
-                        dedup::on_reset(&mut s.dedup);
-                        offline::on_reset(&mut s.offline);
-                        retained::on_reset(&mut s.retained);
+                    wire::MSG_SNAP_MARK if plen >= 2 => {
+                        let part = s.buf[0].wrapping_add(1);
+                        match s.buf[1] {
+                            wire::SNAP_MARK_BEGIN => {
+                                dedup::image_begin(&mut s.dedup, part);
+                                retained::image_begin(&mut s.retained, part);
+                                s.offline_released = s
+                                    .offline_released
+                                    .wrapping_add(offline::image_begin(&mut s.offline, part));
+                            }
+                            wire::SNAP_MARK_EXPORT => {
+                                s.export = Export {
+                                    part,
+                                    bus,
+                                    ..Export::NONE
+                                };
+                                if !export(s, sys, out_chan, now) {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    // `[kind][partition + 1][body]`.
+                    wire::MSG_SNAP_RECORD if plen >= 2 => {
+                        writes += 1;
+                        let (part, body) = (s.buf[1], &s.buf[2..plen]);
+                        match s.buf[0] {
+                            image::IMG_DEDUP => {
+                                dedup::image_restore(&mut s.dedup, part, body, now);
+                            }
+                            image::IMG_OFFLINE => {
+                                offline::image_restore(&mut s.offline, body, now);
+                            }
+                            _ => {}
+                        }
                     }
                     wire::MSG_DEDUP_CHECK => {
                         checks += 1;
@@ -423,7 +531,10 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     }
                     wire::MSG_RETAINED_WRITE => {
                         writes += 1;
-                        retained::on_write(&mut s.retained, &s.buf[..plen], now);
+                        if retained::on_write(&mut s.retained, &s.buf[..plen], now) {
+                            let note = b"[ret] message not retained (retained_refused)";
+                            dev_log(sys, 2, note.as_ptr(), note.len());
+                        }
                     }
                     wire::MSG_RETAINED_READ => {
                         reads += 1;
@@ -485,15 +596,20 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         offline::step(&mut s.offline, now);
 
         // ── 9: component-tagged telemetry, one frame per component ───
-        if now.wrapping_sub(s.last_metrics_ms) >= METRICS_INTERVAL_MS {
-            s.last_metrics_ms = now;
-            let mut m = [0u8; METRIC_BYTES];
-            let n = dedup::metrics(&s.dedup, &mut m);
-            emit_metrics(sys, s.out_metrics, METRIC_ID_DEDUP, &m[..n]);
-            let n = offline::metrics(&s.offline, &mut m);
-            emit_metrics(sys, s.out_metrics, METRIC_ID_OFFLINE, &m[..n]);
-            let n = retained::metrics(&s.retained, &mut m);
-            emit_metrics(sys, s.out_metrics, METRIC_ID_RETAINED, &m[..n]);
+        if let Some(report) = s.ring.due(sys, now, 1) {
+            report.run(sys, 0, ring_metrics::NODE, &dedup::samples(&s.dedup));
+            report.run(
+                sys,
+                dedup::METRICS,
+                ring_metrics::NODE,
+                &offline::samples(&s.offline),
+            );
+            report.run(
+                sys,
+                dedup::METRICS + offline::METRICS,
+                ring_metrics::NODE,
+                &retained::samples(&s.retained),
+            );
         }
 
         // Returning Burst re-runs the domain's exec rotation within the same

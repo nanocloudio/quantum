@@ -125,11 +125,17 @@ pub unsafe fn step(b: &mut Backpressure, sys: &SyscallTable, now: u64) {
     }
 }
 
-/// Fill the component's metric payload. Returns the byte count.
-pub fn metrics(b: &Backpressure, m: &mut [u8; 28]) -> usize {
-    m[0..4].copy_from_slice(&b.rejections.to_le_bytes());
-    m[4..8].copy_from_slice(&b.signals_emitted.to_le_bytes());
-    m[8..12].copy_from_slice(&b.current_entry_credits.to_le_bytes());
-    m[12..16].copy_from_slice(&b.current_byte_credits.to_le_bytes());
-    16
+/// How many readings [`samples`] returns.
+pub const METRICS: usize = 4;
+
+/// What this component reports on the telemetry ring. The manifest lists
+/// these names, in this order.
+pub fn samples(b: &Backpressure) -> [super::ring_metrics::Sample; METRICS] {
+    use super::ring_metrics;
+    [
+        ring_metrics::counter("rejections", i64::from(b.rejections)),
+        ring_metrics::counter("signals_emitted", i64::from(b.signals_emitted)),
+        ring_metrics::gauge("entry_credits", i64::from(b.current_entry_credits)),
+        ring_metrics::gauge("byte_credits", i64::from(b.current_byte_credits)),
+    ]
 }

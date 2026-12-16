@@ -85,8 +85,8 @@ design rather than what runs today.
 
 What exists: sessions carry a tenant field, the apply path threads
 the tenant from the proposal header, `governance`'s tenants component
-enforces per-tenant token buckets, and the dedup key, retained store
-and metric envelopes are all tenant-scoped. The plumbing is
+enforces per-tenant token buckets, and the dedup key and retained store
+are tenant-scoped. Metrics are per node, not per tenant. The plumbing is
 tenant-aware from apply onwards, and wherever a session is reachable
 the tenant is read from it rather than assumed.
 
@@ -125,7 +125,7 @@ connection-level identity, or namespace.
 | **Storage** | Per-PRG snapshots and WAL frames; tenant data never lives in shared frames. |
 | **Compute** | Apply-loop fairness via per-tenant credit budgets in `admission`; no tenant can starve another's apply scheduling. |
 | **Memory** | Per-PRG state arena bounded by manifest; runaway state in one tenant's PRG cannot grow into another tenant's arena. |
-| **Logs / metrics** | `governance`'s telemetry component cardinality includes the tenant dimension; `governance`'s audit component tags every event with the tenant ID. |
+| **Logs / metrics** | Metrics carry no tenant; `governance`'s audit component tags every event with the tenant ID. |
 
 ## Tenant lifecycle
 

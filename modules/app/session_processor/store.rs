@@ -78,12 +78,111 @@ pub fn kin_slot_worker(ss: u32) -> u8 {
     ((kin_decode_slot(ss).1 >> KIN_EPOCH_WORKER_SHIFT) & 0x07) as u8
 }
 
-/// Wipe the message store. The log is purely apply-derived, so a reset
-/// drops it and lets replay repopulate — logical offsets are
-/// deterministic in log order.
-pub fn reset_parts(s: &mut Store) {
+// ── Snapshot image ──────────────────────────────────────────────────
+
+/// Drop every log the raft partition tagged `raft_part` carried.
+pub fn image_begin(s: &mut Store, raft_part: u8) {
     for p in s.parts.iter_mut() {
-        *p = KPart::zero();
+        if p.active == 1 && p.raft_part == raft_part {
+            *p = KPart::zero();
+        }
+    }
+}
+
+/// A log as a snapshot names it: what is not in its entries.
+#[derive(Clone, Copy)]
+pub struct ImageLog<'a> {
+    pub topic: &'a [u8],
+    pub partition: u16,
+    pub log_start: u64,
+    pub next_offset: u64,
+    pub retention_floor: u64,
+}
+
+/// Log `pi`, when the raft partition tagged `raft_part` carries it.
+pub fn image_log(s: &Store, pi: usize, raft_part: u8) -> Option<ImageLog<'_>> {
+    let p = s.parts.get(pi)?;
+    (p.active == 1 && p.raft_part == raft_part).then(|| ImageLog {
+        topic: &p.topic[..usize::from(p.topic_len)],
+        partition: p.partition,
+        log_start: p.log_start,
+        next_offset: p.next_offset,
+        retention_floor: p.retention_floor,
+    })
+}
+
+/// Put an empty log back where its image left it; its entries follow
+/// ([`image_restore_entry`]). `None` with no log slot free.
+pub fn image_restore_log(s: &mut Store, l: &ImageLog<'_>, raft_part: u8) -> Option<usize> {
+    let pi = find_or_create(s, l.topic, l.partition)?;
+    let p = &mut s.parts[pi];
+    p.raft_part = raft_part;
+    p.head = 0;
+    p.tail = 0;
+    p.used = 0;
+    p.log_start = l.log_start;
+    p.next_offset = l.next_offset;
+    p.retention_floor = l.retention_floor;
+    #[cfg(feature = "kafka")]
+    {
+        p.offset_index = super::kafka_log::OffsetIndex::new();
+    }
+    Some(pi)
+}
+
+/// Put one entry back behind those already in log `pi`, under the offset
+/// it had.
+pub fn image_restore_entry(
+    s: &mut Store,
+    pi: usize,
+    data: &[u8],
+    flags: u8,
+    offset: u64,
+    nrec: u32,
+    appended_ms: u64,
+) {
+    let Some(p) = s.parts.get_mut(pi) else {
+        return;
+    };
+    let (next, start) = (p.next_offset, p.log_start);
+    p.next_offset = offset;
+    let _ = push(s, pi, flags, nrec, data, appended_ms);
+    let p = &mut s.parts[pi];
+    p.next_offset = next.max(p.next_offset);
+    // An empty log takes its first entry's offset as its start, which the
+    // image has said already.
+    p.log_start = p.log_start.max(start);
+}
+
+/// Note that the raft partition tagged `raft_part` carries log `pi`.
+pub fn log_applied(s: &mut Store, pi: usize, raft_part: u8) {
+    if let Some(p) = s.parts.get_mut(pi) {
+        p.raft_part = raft_part;
+    }
+}
+
+/// Entry `k` of log `pi`, oldest first: its data, flags, offset, record
+/// count and append time.
+pub fn image_entry(s: &Store, pi: usize, k: usize) -> Option<(&[u8], u8, u64, u32, u64)> {
+    let p = s.parts.get(pi)?;
+    let mut pos = p.tail;
+    let mut i = 0usize;
+    if p.used == 0 {
+        return None;
+    }
+    loop {
+        let (at, len, flags, offset, nrec) = entry_at(p, pos);
+        if i == k {
+            let at = at as usize;
+            let data = p.ring.get(at..at + usize::from(len))?;
+            return Some((data, flags, offset, nrec, entry_appended_ms(p, pos)));
+        }
+        let end = at + u32::from(len);
+        pos = if end >= KSTORE_BYTES as u32 { 0 } else { end };
+        i += 1;
+        if pos == p.head || i > 4096 {
+            return None;
+        }
     }
 }
 
@@ -461,7 +560,7 @@ pub fn retention_floor(s: &Store, pi: usize) -> u64 {
 pub fn oldest_needed_raft_index(s: &Store, partition: u16) -> Option<u64> {
     let mut lowest: Option<u64> = None;
     for pi in 0..KSTORE_PARTS {
-        if s.parts[pi].active == 0 {
+        if !holds_kafka(s, pi) {
             continue;
         }
         // Seek the FLOOR, not the log start: `log_start` also advances
@@ -636,6 +735,8 @@ impl KafkaInflight {
 #[repr(C)]
 pub struct KPart {
     active: u8,
+    /// The raft partition whose entries this log holds, plus one.
+    pub raft_part: u8,
     topic_len: u8,
     pub partition: u16,
     /// High watermark: next logical offset to assign.
@@ -678,6 +779,7 @@ impl KPart {
     pub const fn zero() -> Self {
         Self {
             active: 0,
+            raft_part: 0,
             topic_len: 0,
             partition: 0,
             #[cfg(feature = "kafka")]
@@ -716,6 +818,7 @@ pub fn find_or_create(s: &mut Store, topic: &[u8], partition: u16) -> Option<usi
         if s.parts[i].active == 0 {
             let p = &mut s.parts[i];
             p.active = 1;
+            p.raft_part = 0;
             p.topic_len = topic.len() as u8;
             p.partition = partition;
             p.topic[..topic.len()].copy_from_slice(topic);
@@ -854,9 +957,16 @@ pub fn seek_offset(s: &Store, pi: usize, offset: u64) -> Option<(u16, u64)> {
     s.parts[pi].offset_index.seek(offset)
 }
 
-/// Apply time retention to one partition slot. No-op for an inactive
-/// slot, so the caller can sweep the whole table without first asking
-/// which slots are live.
+/// Whether slot `pi` holds a Kafka partition, which retention and
+/// compaction apply to. An AMQP queue anchors nothing in the raft log, and
+/// its messages stay until they are consumed.
+#[cfg(feature = "kafka")]
+fn holds_kafka(s: &Store, pi: usize) -> bool {
+    pi < KSTORE_PARTS && s.parts[pi].active != 0 && s.parts[pi].offset_index.partitions_seen() != 0
+}
+
+/// Apply time retention to one partition slot. No-op for one that is
+/// inactive or an AMQP queue, so the caller can sweep the whole table.
 #[cfg(feature = "kafka")]
 pub fn expire_partition(
     s: &mut Store,
@@ -865,10 +975,18 @@ pub fn expire_partition(
     retention_ms: u64,
     budget: u32,
 ) -> u32 {
-    if pi >= KSTORE_PARTS || s.parts[pi].active == 0 {
+    if !holds_kafka(s, pi) {
         return 0;
     }
     let n = expire_tail(&mut s.parts[pi], now_ms, retention_ms, budget);
+    let p = &mut s.parts[pi];
+    if p.used == 0 && p.retention_floor >= p.next_offset {
+        // Every record is gone. The anchors are sparse, so the last one
+        // stays in front of whatever comes next and would hold the raft log
+        // from there on for a topic that has gone quiet. The next record
+        // gets an anchor of its own.
+        p.offset_index.clear();
+    }
     s.evictions = s.evictions.wrapping_add(n);
     n
 }
@@ -931,7 +1049,7 @@ const COMPACT_SCAN: usize = 32;
 /// the exact comparison is a byte-range compare the ring can already do.
 #[cfg(feature = "kafka")]
 pub fn compact_partition(s: &mut Store, pi: usize, budget: u32) -> u32 {
-    if pi >= KSTORE_PARTS || s.parts[pi].active == 0 || s.parts[pi].used == 0 {
+    if !holds_kafka(s, pi) || s.parts[pi].used == 0 {
         return 0;
     }
     // (key ring position, key length) per scanned batch; `None` when the

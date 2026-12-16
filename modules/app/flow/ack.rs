@@ -372,22 +372,23 @@ pub unsafe fn step_timeouts(a: &mut Ack, sys: &SyscallTable, now: u64) {
     }
 }
 
-/// Fill the component's metric payload. Returns the byte count.
-pub fn metrics(a: &Ack, m: &mut [u8; 36]) -> usize {
-    m[0..4].copy_from_slice(&a.acks_emitted.to_le_bytes());
-    m[4..8].copy_from_slice(&a.redelivers.to_le_bytes());
-    m[8..12].copy_from_slice(&a.abandoned.to_le_bytes());
-    let mut inflight = 0u32;
-    for i in 0..MAX_INFLIGHT {
-        if a.entries[i].active == 1 {
-            inflight += 1;
-        }
-    }
-    m[12..16].copy_from_slice(&inflight.to_le_bytes());
-    m[16..20].copy_from_slice(&a.register_refused.to_le_bytes());
-    m[20..24].copy_from_slice(&a.full_stalls.to_le_bytes());
-    m[24..28].copy_from_slice(&a.emit_retries.to_le_bytes());
-    m[28..32].copy_from_slice(&a.superseded.to_le_bytes());
-    m[32..36].copy_from_slice(&a.term_unknown.to_le_bytes());
-    36
+/// How many readings [`samples`] returns.
+pub const METRICS: usize = 9;
+
+/// What this component reports on the telemetry ring. The manifest lists
+/// these names, in this order.
+pub fn samples(a: &Ack) -> [super::ring_metrics::Sample; METRICS] {
+    use super::ring_metrics;
+    let inflight = a.entries.iter().filter(|e| e.active == 1).count() as u32;
+    [
+        ring_metrics::counter("acks_emitted", i64::from(a.acks_emitted)),
+        ring_metrics::counter("redelivers", i64::from(a.redelivers)),
+        ring_metrics::counter("abandoned", i64::from(a.abandoned)),
+        ring_metrics::gauge("inflight", i64::from(inflight)),
+        ring_metrics::counter("registers_refused", i64::from(a.register_refused)),
+        ring_metrics::counter("full_stalls", i64::from(a.full_stalls)),
+        ring_metrics::counter("emit_retries", i64::from(a.emit_retries)),
+        ring_metrics::counter("superseded", i64::from(a.superseded)),
+        ring_metrics::counter("term_unknown", i64::from(a.term_unknown)),
+    ]
 }

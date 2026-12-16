@@ -4,6 +4,16 @@
 //! responses back into MQTT frames, holding per-connection decode state
 //! (partial packets, MQTT 5 topic aliases).
 //!
+//! ## A connection's packets
+//!
+//! Its first packet is CONNECT, and nothing behind it is decoded until the
+//! CONNACK is written: the session does not exist before the CONNECT
+//! commits. What a client sends meanwhile waits in its reassembly buffer.
+//! A packet MQTT does not allow ends the connection ([`end_conn`]), as
+//! does every DISCONNECT and refusing CONNACK the broker sends; whatever
+//! still arrives on it is dropped until the transport says it closed, which
+//! the session is told of.
+//!
 //! ## Per-step bound
 //!
 //! `on_frame` handles ONE client record per call; `step` drains at most
@@ -16,7 +26,7 @@ use super::{dev_log, dev_millis, wire};
 /// MQTT 5 property identifier: Maximum Packet Size (four-byte integer).
 const PROP_MAXIMUM_PACKET_SIZE: u8 = 0x27;
 /// The CONNACK's properties: Maximum Packet Size, its identifier and value.
-const CONNACK_PROPS_LEN: usize = 1 + 4;
+const CONNACK_PROPS_LEN: usize = (1 + 4) + (1 + 2);
 
 // MQTT packet types
 const PKT_CONNECT: u8 = 1;
@@ -46,11 +56,11 @@ const MAX_PACKET: usize = 8192;
 const RESP_BUF: usize = MAX_PACKET + 16;
 /// Concurrent MQTT connections per node.
 ///
-/// Each `ConnCtx` is 528 bytes resident (a `REASS_INLINE` reassembly
+/// Each `ConnCtx` is 544 bytes resident (a `REASS_INLINE` reassembly
 /// buffer plus counters and pool handles), so the table is
-/// `MAX_CONNS * 528 B` = 8.25 MiB. Anything larger a connection needs
-/// is lent from a shared pool only while it is in use: a `MAX_PACKET`
-/// reassembly page (`BIG_POOL` = 128 pages, 1 MiB) while a packet
+/// `MAX_CONNS * 544 B` = 8.5 MiB. Anything larger a connection needs
+/// is lent from a shared pool only while it is in use: a `REASS_PAGE`
+/// reassembly page (`BIG_POOL` = 128 pages, 2 MiB) while a packet
 /// longer than the inline buffer is partial, and a topic-alias table
 /// (`ALIAS_POOL` = 256 tables, 536 KiB) from the first alias an MQTT 5
 /// connection binds in either direction. See `kafka.rs`'s `KCONNS`
@@ -66,9 +76,13 @@ const MAX_TOPIC_ALIASES_PER_CONN: usize = 16;
 const ALIAS_TOPIC_MAX: usize = 128;
 /// Reassembly bytes resident in every `ConnCtx`. Covers every control
 /// packet and the common small PUBLISH; a partial packet that outgrows
-/// it moves the connection onto a pooled `MAX_PACKET` page.
+/// it moves the connection onto a pooled `REASS_PAGE` page.
 const REASS_INLINE: usize = 512;
-/// Pooled `MAX_PACKET` reassembly pages. A page is held only while a
+/// A pooled reassembly page: a partial packet and the largest record that
+/// can arrive behind it, so a connection whose packets are being decoded
+/// never outgrows one.
+const REASS_PAGE: usize = 2 * MAX_PACKET;
+/// Pooled `REASS_PAGE` reassembly pages. A page is held only while a
 /// connection has a partial packet longer than `REASS_INLINE`, so this
 /// bounds the number of large packets in flight mid-reassembly, not
 /// the number of connections.
@@ -100,6 +114,25 @@ impl TopicAlias {
 
 /// One topic-alias table: the unit the alias pool lends out.
 type AliasTable = [TopicAlias; MAX_TOPIC_ALIASES_PER_CONN];
+
+/// Nothing decoded yet: the first packet is CONNECT.
+const PHASE_NEW: u8 = 0;
+/// CONNECT handed on, its CONNACK not written yet.
+const PHASE_CONNECTING: u8 = 1;
+const PHASE_UP: u8 = 2;
+/// The broker is done with the connection, and the transport is asked to
+/// close it.
+const PHASE_ENDED: u8 = 3;
+/// The transport closed it, and the session has still to be told.
+const PHASE_GONE: u8 = 4;
+
+/// Longest client id accepted, and longest topic published to.
+const CLIENT_ID_MAX: usize = 256;
+const TOPIC_MAX: usize = 1024;
+/// The client id given to a client that brings none: this, then
+/// [`ConnCtx::minted`] in hex.
+const MINTED_PREFIX: &[u8; 5] = b"auto-";
+const MINTED_LEN: usize = MINTED_PREFIX.len() + 16;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -144,6 +177,16 @@ struct ConnCtx {
     /// numbering: where each packet ends, for the anchor's
     /// acknowledgements (anchor continuity).
     in_bytes: u64,
+    /// The random number the connection's client id was made from, when
+    /// the client brought none and has to be told (0: not so).
+    minted: u64,
+    /// `PHASE_*`.
+    phase: u8,
+    /// The session has been handed this connection's CONNECT, so it has to
+    /// hear of its close.
+    told: u8,
+    /// The frame edge refused the close request: asked again.
+    close_owed: u8,
 }
 
 impl ConnCtx {
@@ -160,6 +203,10 @@ impl ConnCtx {
             protocol_version: 0,
             active: 0,
             in_bytes: 0,
+            minted: 0,
+            phase: PHASE_NEW,
+            told: 0,
+            close_owed: 0,
         }
     }
 }
@@ -193,6 +240,11 @@ pub struct Mqtt {
     /// before any further raw bytes are taken, or a later packet
     /// overtakes it and the session sees this connection out of order.
     held_ci: u16,
+    /// Connections with something to do that no new record will prompt,
+    /// one bit per slot, and how many: packets that came with the CONNECT,
+    /// now its CONNACK is out, or a close request to ask again.
+    wake: [u64; MAX_CONNS / 64],
+    wake_n: u32,
     /// Decoded packets the proposal edge refused and this codec held
     /// (retried, never dropped). Steady state 0.
     proposals_held: u32,
@@ -204,11 +256,11 @@ pub struct Mqtt {
     /// (`wire::publish_fits`) — DISCONNECT with Packet too large to an
     /// MQTT 5 client, then closed.
     packets_too_large: u32,
-    /// Records dropped because a partial packet outgrew `REASS_INLINE`
+    /// Connections ended because a partial packet outgrew `REASS_INLINE`
     /// while every `big_pool` page was held. Steady state 0.
     reass_pool_full: u32,
     /// Alias bindings refused because every `alias_pool` table was
-    /// held: an inbound one drops the PUBLISH, an outbound one
+    /// held: an inbound one ends the connection, an outbound one
     /// delivers with the full topic. Steady state 0.
     alias_pool_full: u32,
 
@@ -216,11 +268,11 @@ pub struct Mqtt {
     /// Direct index from conn id to its `conns` slot: `0` = no slot,
     /// otherwise `slot + 1`. Maintained on create and close.
     slot_by_conn: [u16; CONN_ID_SPACE],
-    /// `MAX_PACKET` reassembly pages lent to connections whose partial
+    /// `REASS_PAGE` reassembly pages lent to connections whose partial
     /// packet outgrows the inline buffer. `big_owner[i]` is `1 + conn
     /// slot` while page `i` is held, 0 while free; `big_free` is a
     /// stack of the free page indices, `big_free_len` deep.
-    big_pool: [[u8; MAX_PACKET]; BIG_POOL],
+    big_pool: [[u8; REASS_PAGE]; BIG_POOL],
     big_owner: [u16; BIG_POOL],
     big_free: [u16; BIG_POOL],
     big_free_len: u16,
@@ -243,25 +295,53 @@ pub struct Mqtt {
 }
 
 impl Mqtt {
-    fn find_or_create_conn(&mut self, conn_id: wire::ConnId) -> usize {
-        let hit = self.slot_by_conn[conn_id as usize];
-        if hit != 0 {
-            return (hit - 1) as usize;
+    /// `conn_id`'s slot, if it has one.
+    fn find_conn(&self, conn_id: wire::ConnId) -> Option<usize> {
+        usize::from(self.slot_by_conn[usize::from(conn_id)]).checked_sub(1)
+    }
+
+    /// `conn_id`'s slot, taking one for a new connection; `None` when every
+    /// slot is another's.
+    fn find_or_create_conn(&mut self, conn_id: wire::ConnId) -> Option<usize> {
+        if let Some(ci) = self.find_conn(conn_id) {
+            return Some(ci);
         }
-        for i in 0..MAX_CONNS {
-            if self.conns[i].active == 0 {
-                self.conns[i] = ConnCtx {
-                    conn_id,
-                    active: 1,
-                    ..ConnCtx::zero()
-                };
-                self.slot_by_conn[conn_id as usize] = (i as u16) + 1;
-                return i;
-            }
+        let i = self.conns.iter().position(|c| c.active == 0)?;
+        self.conns[i] = ConnCtx {
+            conn_id,
+            active: 1,
+            ..ConnCtx::zero()
+        };
+        self.slot_by_conn[usize::from(conn_id)] = (i as u16) + 1;
+        Some(i)
+    }
+
+    /// Have [`flush_held`] come back to connection `ci`.
+    fn wake_set(&mut self, ci: usize) {
+        let bit = 1u64 << (ci % 64);
+        if self.wake[ci / 64] & bit == 0 {
+            self.wake[ci / 64] |= bit;
+            self.wake_n += 1;
         }
-        // Table full: slot 0 is shared, and the index is left clear so
-        // the next record for this conn tries again for a free slot.
-        0
+    }
+
+    fn wake_clear(&mut self, ci: usize) {
+        let bit = 1u64 << (ci % 64);
+        if self.wake[ci / 64] & bit != 0 {
+            self.wake[ci / 64] &= !bit;
+            self.wake_n = self.wake_n.saturating_sub(1);
+        }
+    }
+
+    /// The next connection to come back to.
+    fn wake_take(&mut self) -> Option<usize> {
+        if self.wake_n == 0 {
+            return None;
+        }
+        let w = self.wake.iter().position(|&w| w != 0)?;
+        let ci = w * 64 + self.wake[w].trailing_zeros() as usize;
+        self.wake_clear(ci);
+        Some(ci)
     }
 
     /// Release `conn_id`'s slot, if it has one, returning any pooled
@@ -272,6 +352,7 @@ impl Mqtt {
             let ci = (hit - 1) as usize;
             self.reass_release_page(ci);
             self.alias_release(ci);
+            self.wake_clear(ci);
             self.conns[ci] = ConnCtx::zero();
             self.slot_by_conn[conn_id as usize] = 0;
         }
@@ -287,7 +368,7 @@ impl Mqtt {
         if big == 0 {
             (self.conns[ci].reass_inline.as_mut_ptr(), REASS_INLINE)
         } else {
-            (self.big_pool[(big - 1) as usize].as_mut_ptr(), MAX_PACKET)
+            (self.big_pool[(big - 1) as usize].as_mut_ptr(), REASS_PAGE)
         }
     }
 
@@ -305,10 +386,10 @@ impl Mqtt {
     /// Make room for `need` bytes in connection `ci`'s reassembly
     /// buffer, moving it onto a pooled page (inline bytes copied
     /// across) when the inline buffer is too small. `false` when
-    /// `need` exceeds `MAX_PACKET` or every page is held; the caller
-    /// then drops the stream as it does an oversize packet.
+    /// `need` exceeds `REASS_PAGE` or every page is held; the caller
+    /// then ends the connection.
     fn reass_reserve(&mut self, ci: usize, need: usize) -> bool {
-        if need > MAX_PACKET {
+        if need > REASS_PAGE {
             return false;
         }
         if need <= REASS_INLINE || self.conns[ci].big != 0 {
@@ -354,8 +435,7 @@ impl Mqtt {
         }
     }
 
-    /// Discard connection `ci`'s partial bytes and release its page:
-    /// the oversize / malformed-stream reset.
+    /// Discard connection `ci`'s partial bytes and release its page.
     fn reass_reset(&mut self, ci: usize) {
         self.conns[ci].reass_len = 0;
         self.reass_release_page(ci);
@@ -453,8 +533,8 @@ impl Mqtt {
 const _: () = assert!(MAX_CONNS < u16::MAX as usize);
 const _: () = assert!(BIG_POOL < u16::MAX as usize);
 const _: () = assert!(ALIAS_POOL < u16::MAX as usize);
-/// The codec's whole state stays under 12 MiB: ~10.4 MiB as built
-/// (conns 8,650,752 + big_pool 1,048,576 + alias_pool 548,864 +
+/// The codec's whole state stays under 12 MiB: ~11.2 MiB as built
+/// (conns 8,912,896 + big_pool 2,097,152 + alias_pool 548,864 +
 /// slot_by_conn 131,072 + the four staging buffers and counters). The
 /// connection table is the only term that scales with `MAX_CONNS`, so
 /// the bound makes the next doubling an explicit decision against the
@@ -499,132 +579,99 @@ fn encode_varint(buf: &mut [u8], mut val: u32) -> usize {
     i
 }
 
-fn read_utf8_string(buf: &[u8]) -> (&[u8], usize) {
-    if buf.len() < 2 {
-        return (&[], 0);
-    }
-    let len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
-    if buf.len() < 2 + len {
-        return (&[], 0);
-    }
-    (&buf[2..2 + len], 2 + len)
-}
-
 // ── MQTT 5 property block ────────────────────────────────────────────────
 
-const PROP_MESSAGE_EXPIRY_INTERVAL: u8 = 0x02;
-const PROP_SUBSCRIPTION_IDENTIFIER: u8 = 0x0B;
 const PROP_SESSION_EXPIRY_INTERVAL: u8 = 0x11;
-const PROP_SERVER_KEEP_ALIVE: u8 = 0x13;
+const PROP_ASSIGNED_CLIENT_ID: u8 = 0x12;
+const PROP_AUTHENTICATION_METHOD: u8 = 0x15;
+const PROP_WILL_DELAY_INTERVAL: u8 = 0x18;
 const PROP_RECEIVE_MAXIMUM: u8 = 0x21;
 const PROP_TOPIC_ALIAS_MAXIMUM: u8 = 0x22;
 const PROP_TOPIC_ALIAS: u8 = 0x23;
 const PROP_USER_PROPERTY: u8 = 0x26;
-const PROP_WILL_DELAY_INTERVAL: u8 = 0x18;
 
 #[derive(Clone, Copy, Default)]
 struct Mqtt5Props {
-    topic_alias: u16,
+    /// The PUBLISH's alias; `Some(0)` is one the client may not use.
+    topic_alias: Option<u16>,
     /// CONNECT property 0x22 — upper bound on alias values the server
     /// is permitted to send to this client (MQTT 5 §3.1.2.11.5).
     topic_alias_maximum: u16,
-    message_expiry_s: u32,
-    session_expiry_s: u32,
-    receive_maximum: u16,
-    subscription_id: u32,
+    session_expiry_s: Option<u32>,
+    /// `Some(0)` is a protocol error.
+    receive_maximum: Option<u16>,
     will_delay_s: u32,
-    has_will_delay: bool,
+    auth_method: bool,
 }
 
-fn parse_properties(buf: &[u8]) -> (Mqtt5Props, usize) {
-    let mut props = Mqtt5Props::default();
-    let (prop_len, vlen) = decode_varint(buf);
+/// The length of the value of property `id` at the front of `b` (MQTT 5
+/// §2.2.2.2); `None` for an identifier that is none, or a value cut short.
+fn prop_value_len(id: u8, b: &[u8]) -> Option<usize> {
+    let field = |at: usize| -> Option<usize> {
+        let n = u16::from_be_bytes([*b.get(at)?, *b.get(at + 1)?]);
+        Some(at + 2 + usize::from(n))
+    };
+    let n = match id {
+        0x01 | 0x17 | 0x19 | 0x24 | 0x25 | 0x28 | 0x29 | 0x2A => 1,
+        0x13 | PROP_RECEIVE_MAXIMUM | PROP_TOPIC_ALIAS_MAXIMUM | PROP_TOPIC_ALIAS => 2,
+        0x02
+        | PROP_SESSION_EXPIRY_INTERVAL
+        | PROP_WILL_DELAY_INTERVAL
+        | PROP_MAXIMUM_PACKET_SIZE => 4,
+        0x0B => match decode_varint(b) {
+            (_, 0) => return None,
+            (_, n) => n,
+        },
+        0x03
+        | 0x08
+        | 0x09
+        | PROP_ASSIGNED_CLIENT_ID
+        | PROP_AUTHENTICATION_METHOD
+        | 0x16
+        | 0x1A
+        | 0x1C
+        | 0x1F => field(0)?,
+        PROP_USER_PROPERTY => field(field(0)?)?,
+        _ => return None,
+    };
+    (n <= b.len()).then_some(n)
+}
+
+/// Walk the property block at the front of `buf`, giving each property's
+/// identifier and value. Returns the block's whole length, or `None` for
+/// one that is malformed.
+fn walk_properties<'a>(buf: &'a [u8], mut each: impl FnMut(u8, &'a [u8])) -> Option<usize> {
+    let (len, vlen) = decode_varint(buf);
     if vlen == 0 {
-        return (props, 0);
+        return None;
     }
-    let end = vlen + prop_len as usize;
-    if end > buf.len() {
-        return (props, 0);
+    let end = vlen + len as usize;
+    let mut rest = buf.get(vlen..end)?;
+    while let Some((&id, after)) = rest.split_first() {
+        let n = prop_value_len(id, after)?;
+        let (value, next) = after.split_at_checked(n)?;
+        each(id, value);
+        rest = next;
     }
-    let mut pos = vlen;
-    while pos < end {
-        let id = buf[pos];
-        pos += 1;
+    Some(end)
+}
+
+fn parse_properties(buf: &[u8]) -> Option<(Mqtt5Props, usize)> {
+    let mut props = Mqtt5Props::default();
+    let end = walk_properties(buf, |id, v| {
+        let two = || v.first_chunk().map(|b| u16::from_be_bytes(*b));
+        let four = || v.first_chunk().map(|b| u32::from_be_bytes(*b));
         match id {
-            PROP_MESSAGE_EXPIRY_INTERVAL
-            | PROP_SESSION_EXPIRY_INTERVAL
-            | PROP_WILL_DELAY_INTERVAL => {
-                if pos + 4 > end {
-                    break;
-                }
-                let v = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
-                match id {
-                    PROP_MESSAGE_EXPIRY_INTERVAL => props.message_expiry_s = v,
-                    PROP_SESSION_EXPIRY_INTERVAL => props.session_expiry_s = v,
-                    PROP_WILL_DELAY_INTERVAL => {
-                        props.will_delay_s = v;
-                        props.has_will_delay = true;
-                    }
-                    _ => {}
-                }
-                pos += 4;
-            }
-            PROP_RECEIVE_MAXIMUM
-            | PROP_TOPIC_ALIAS_MAXIMUM
-            | PROP_TOPIC_ALIAS
-            | PROP_SERVER_KEEP_ALIVE => {
-                if pos + 2 > end {
-                    break;
-                }
-                let v = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
-                match id {
-                    PROP_RECEIVE_MAXIMUM => props.receive_maximum = v,
-                    PROP_TOPIC_ALIAS => props.topic_alias = v,
-                    PROP_TOPIC_ALIAS_MAXIMUM => props.topic_alias_maximum = v,
-                    _ => {}
-                }
-                pos += 2;
-            }
-            PROP_SUBSCRIPTION_IDENTIFIER => {
-                let (v, vlen) = decode_varint(&buf[pos..end]);
-                if vlen == 0 {
-                    break;
-                }
-                props.subscription_id = v;
-                pos += vlen;
-            }
-            PROP_USER_PROPERTY => {
-                if pos + 2 > end {
-                    break;
-                }
-                let klen = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
-                if pos + 2 + klen > end {
-                    break;
-                }
-                let vpos = pos + 2 + klen;
-                if vpos + 2 > end {
-                    break;
-                }
-                let vlen = u16::from_be_bytes([buf[vpos], buf[vpos + 1]]) as usize;
-                if vpos + 2 + vlen > end {
-                    break;
-                }
-                pos = vpos + 2 + vlen;
-            }
-            _ => {
-                // Unknown property: for safety, skip to end of block
-                if pos + 2 <= end {
-                    let slen = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
-                    if pos + 2 + slen <= end {
-                        pos += 2 + slen;
-                        continue;
-                    }
-                }
-                break;
-            }
+            PROP_SESSION_EXPIRY_INTERVAL => props.session_expiry_s = four(),
+            PROP_WILL_DELAY_INTERVAL => props.will_delay_s = four().unwrap_or(0),
+            PROP_RECEIVE_MAXIMUM => props.receive_maximum = two(),
+            PROP_TOPIC_ALIAS => props.topic_alias = two(),
+            PROP_TOPIC_ALIAS_MAXIMUM => props.topic_alias_maximum = two().unwrap_or(0),
+            PROP_AUTHENTICATION_METHOD => props.auth_method = true,
+            _ => {}
         }
-    }
-    (props, end)
+    })?;
+    Some((props, end))
 }
 
 /// Caps shared with `session_processor`'s QOP_PUBLISH V2 body
@@ -635,119 +682,40 @@ const MAX_USER_PROPS_COUNT: usize = 4;
 const MAX_USER_PROP_KEY_LEN: usize = 64;
 const MAX_USER_PROP_VAL_LEN: usize = 128;
 
-/// Scan an MQTT 5 property block (same shape `parse_properties`
-/// consumes) and emit a self-delimiting User Property block into
-/// `out`:
+/// Scan an MQTT 5 property block and emit a self-delimiting User Property
+/// block into `out`:
 ///   `[count:u8][per prop: key_len:u16 BE, key, val_len:u16 BE, val]`
 ///
-/// Skips other property ids — they were already consumed by
-/// `parse_properties` for their typed fields. Returns the number of
-/// bytes written, or 0 if `out` is too small or the block doesn't
-/// parse. Properties beyond `MAX_USER_PROPS_COUNT` (or oversized
-/// key/value pairs) are dropped silently — admission control rather
-/// than apply-side state corruption.
+/// Returns the number of bytes written. Properties beyond
+/// `MAX_USER_PROPS_COUNT`, and pairs past the key and value caps or the
+/// room in `out`, are left out.
 fn extract_user_props_block(buf: &[u8], out: &mut [u8]) -> usize {
-    if out.is_empty() {
+    let Some((count, mut room)) = out.split_first_mut() else {
         return 0;
-    }
-    let (prop_len, vlen) = decode_varint(buf);
-    if vlen == 0 {
-        out[0] = 0;
-        return 1;
-    }
-    let end = vlen + prop_len as usize;
-    if end > buf.len() {
-        out[0] = 0;
-        return 1;
-    }
-
-    let count_off = 0usize;
-    let mut write_off = 1usize;
-    let mut written_count = 0u8;
-    out[count_off] = 0;
-    let mut pos = vlen;
-    while pos < end {
-        let id = buf[pos];
-        pos += 1;
-        match id {
-            PROP_MESSAGE_EXPIRY_INTERVAL
-            | PROP_SESSION_EXPIRY_INTERVAL
-            | PROP_WILL_DELAY_INTERVAL => {
-                if pos + 4 > end {
-                    break;
-                }
-                pos += 4;
-            }
-            PROP_RECEIVE_MAXIMUM
-            | PROP_TOPIC_ALIAS_MAXIMUM
-            | PROP_TOPIC_ALIAS
-            | PROP_SERVER_KEEP_ALIVE => {
-                if pos + 2 > end {
-                    break;
-                }
-                pos += 2;
-            }
-            PROP_SUBSCRIPTION_IDENTIFIER => {
-                let (_, sv) = decode_varint(&buf[pos..end]);
-                if sv == 0 {
-                    break;
-                }
-                pos += sv;
-            }
-            PROP_USER_PROPERTY => {
-                if pos + 2 > end {
-                    break;
-                }
-                let klen = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
-                if pos + 2 + klen > end {
-                    break;
-                }
-                let kstart = pos + 2;
-                let vpos = kstart + klen;
-                if vpos + 2 > end {
-                    break;
-                }
-                let vlenv = u16::from_be_bytes([buf[vpos], buf[vpos + 1]]) as usize;
-                if vpos + 2 + vlenv > end {
-                    break;
-                }
-                let vstart = vpos + 2;
-                pos = vstart + vlenv;
-                // Admission control: drop overcap entries.
-                if (written_count as usize) >= MAX_USER_PROPS_COUNT {
-                    continue;
-                }
-                if klen > MAX_USER_PROP_KEY_LEN || vlenv > MAX_USER_PROP_VAL_LEN {
-                    continue;
-                }
-                let need = 2 + klen + 2 + vlenv;
-                if write_off + need > out.len() {
-                    break;
-                }
-                out[write_off..write_off + 2].copy_from_slice(&(klen as u16).to_be_bytes());
-                out[write_off + 2..write_off + 2 + klen]
-                    .copy_from_slice(&buf[kstart..kstart + klen]);
-                let vlen_off = write_off + 2 + klen;
-                out[vlen_off..vlen_off + 2].copy_from_slice(&(vlenv as u16).to_be_bytes());
-                out[vlen_off + 2..vlen_off + 2 + vlenv]
-                    .copy_from_slice(&buf[vstart..vstart + vlenv]);
-                write_off += need;
-                written_count += 1;
-            }
-            _ => {
-                if pos + 2 <= end {
-                    let slen = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
-                    if pos + 2 + slen <= end {
-                        pos += 2 + slen;
-                        continue;
-                    }
-                }
-                break;
-            }
+    };
+    *count = 0;
+    let mut written = 1usize;
+    // The wire's `[klen][key][vlen][val]` is the block's own.
+    let _ = walk_properties(buf, |id, pair| {
+        if id != PROP_USER_PROPERTY || usize::from(*count) >= MAX_USER_PROPS_COUNT {
+            return;
         }
-    }
-    out[count_off] = written_count;
-    write_off
+        let klen = pair
+            .first_chunk()
+            .map_or(0, |b| usize::from(u16::from_be_bytes(*b)));
+        if klen > MAX_USER_PROP_KEY_LEN
+            || pair.len() > 4 + klen + MAX_USER_PROP_VAL_LEN
+            || pair.len() > room.len()
+        {
+            return;
+        }
+        let (to, left) = core::mem::take(&mut room).split_at_mut(pair.len());
+        to.copy_from_slice(pair);
+        room = left;
+        written += pair.len();
+        *count += 1;
+    });
+    written
 }
 
 // ── CONNECT fields ────────────────────────────────────────────────────────
@@ -757,12 +725,14 @@ const CONNECT_FLAG_WILL_QOS_MASK: u8 = 0x18;
 const CONNECT_FLAG_WILL_FLAG: u8 = 0x04;
 const CONNECT_FLAG_CLEAN_START: u8 = 0x02;
 const CONNECT_FLAG_USERNAME: u8 = 0x80;
+const CONNECT_FLAG_PASSWORD: u8 = 0x40;
+const CONNECT_FLAG_RESERVED: u8 = 0x01;
 
 #[derive(Clone, Copy, Default)]
 struct ConnectInfo<'a> {
     client_id: &'a [u8],
     protocol_version: u8,
-    clean_start: u8,
+    clean_start: bool,
     keep_alive: u16,
     username: &'a [u8],
     will: Option<WillInfo<'a>>,
@@ -778,70 +748,143 @@ struct WillInfo<'a> {
     delay_s: u32,
 }
 
-fn parse_connect(body: &[u8]) -> ConnectInfo<'_> {
-    let mut info = ConnectInfo::default();
-    let (_name, pn_len) = read_utf8_string(body);
-    if pn_len == 0 {
-        return info;
+/// Why a CONNECT is not taken: the protocol version its answer is written
+/// in (0: none can be), and the MQTT 5 reason.
+struct NotConnected {
+    version: u8,
+    reason: u8,
+}
+
+/// Cuts fields off the front of a packet; `None` past its end.
+struct Cut<'a> {
+    b: &'a [u8],
+}
+
+impl<'a> Cut<'a> {
+    fn u8(&mut self) -> Option<u8> {
+        let (&v, rest) = self.b.split_first()?;
+        self.b = rest;
+        Some(v)
     }
-    let mut cur = pn_len;
-    if cur + 4 > body.len() {
-        return info;
+    fn be16(&mut self) -> Option<u16> {
+        let (v, rest) = self.b.split_first_chunk()?;
+        self.b = rest;
+        Some(u16::from_be_bytes(*v))
     }
-    info.protocol_version = body[cur];
-    cur += 1;
-    let flags = body[cur];
-    cur += 1;
-    info.clean_start = if (flags & CONNECT_FLAG_CLEAN_START) != 0 {
-        1
-    } else {
-        0
+    /// `[len:u16 BE][bytes]`.
+    fn field(&mut self) -> Option<&'a [u8]> {
+        let n = usize::from(self.be16()?);
+        let (v, rest) = self.b.split_at_checked(n)?;
+        self.b = rest;
+        Some(v)
+    }
+    fn props(&mut self) -> Option<Mqtt5Props> {
+        let (p, n) = parse_properties(self.b)?;
+        self.b = self.b.get(n..)?;
+        Some(p)
+    }
+}
+
+/// Decode a CONNECT (MQTT 3.1.1 §3.1, MQTT 5 §3.1).
+fn parse_connect(body: &[u8]) -> Result<ConnectInfo<'_>, NotConnected> {
+    let mut c = Cut { b: body };
+    let silent = NotConnected {
+        version: 0,
+        reason: wire::MQTT_REASON_MALFORMED,
     };
-    info.keep_alive = u16::from_be_bytes([body[cur], body[cur + 1]]);
-    cur += 2;
-
-    if info.protocol_version >= 5 {
-        let (props, plen) = parse_properties(&body[cur..]);
-        info.props = props;
-        cur += plen;
+    let (Some(name), Some(version)) = (c.field(), c.u8()) else {
+        return Err(silent);
+    };
+    let known = match version {
+        3 => name == b"MQIsdp",
+        4 | 5 => name == b"MQTT",
+        _ => false,
+    };
+    if !known {
+        if name != b"MQTT" && name != b"MQIsdp" {
+            return Err(silent);
+        }
+        // A bridge asks with the high bit set, and asks again without it
+        // when told no.
+        return Err(NotConnected {
+            version: if (6..0x80).contains(&version) { 5 } else { 4 },
+            reason: wire::MQTT_REASON_UNSUPPORTED_VERSION,
+        });
     }
+    let bad = |reason: u8| NotConnected { version, reason };
+    let malformed = || bad(wire::MQTT_REASON_MALFORMED);
 
-    let (client_id, cid_len) = read_utf8_string(&body[cur..]);
-    info.client_id = client_id;
-    cur += cid_len;
-
-    if (flags & CONNECT_FLAG_WILL_FLAG) != 0 && cur < body.len() {
-        let mut will = WillInfo {
-            qos: (flags & CONNECT_FLAG_WILL_QOS_MASK) >> 3,
-            retain: u8::from((flags & CONNECT_FLAG_WILL_RETAIN) != 0),
-            ..Default::default()
+    let flags = c.u8().ok_or_else(malformed)?;
+    let has_will = flags & CONNECT_FLAG_WILL_FLAG != 0;
+    let will_qos = (flags & CONNECT_FLAG_WILL_QOS_MASK) >> 3;
+    let will_retain = flags & CONNECT_FLAG_WILL_RETAIN != 0;
+    if flags & CONNECT_FLAG_RESERVED != 0
+        || will_qos == 3
+        || (!has_will && (will_qos != 0 || will_retain))
+        || (version == 4
+            && flags & (CONNECT_FLAG_USERNAME | CONNECT_FLAG_PASSWORD) == CONNECT_FLAG_PASSWORD)
+    {
+        return Err(malformed());
+    }
+    let mut info = ConnectInfo {
+        protocol_version: version,
+        clean_start: flags & CONNECT_FLAG_CLEAN_START != 0,
+        keep_alive: c.be16().ok_or_else(malformed)?,
+        ..ConnectInfo::default()
+    };
+    if version >= 5 {
+        info.props = c.props().ok_or_else(malformed)?;
+        if info.props.receive_maximum == Some(0) {
+            return Err(bad(wire::MQTT_REASON_PROTOCOL_ERROR));
+        }
+        if info.props.auth_method {
+            return Err(bad(wire::MQTT_REASON_BAD_AUTH_METHOD));
+        }
+    }
+    info.client_id = c.field().ok_or_else(malformed)?;
+    if info.client_id.len() > CLIENT_ID_MAX
+        || (info.client_id.is_empty() && version < 5 && !info.clean_start)
+    {
+        return Err(bad(wire::MQTT_REASON_BAD_CLIENT_ID));
+    }
+    if has_will {
+        let delay_s = if version >= 5 {
+            c.props().ok_or_else(malformed)?.will_delay_s
+        } else {
+            0
         };
-        if info.protocol_version >= 5 {
-            let (wprops, wlen) = parse_properties(&body[cur..]);
-            will.delay_s = wprops.will_delay_s;
-            cur += wlen;
+        let topic = c.field().ok_or_else(malformed)?;
+        let payload = c.field().ok_or_else(malformed)?;
+        if !wire::mqtt_topic_valid(topic) {
+            return Err(bad(wire::MQTT_REASON_BAD_TOPIC));
         }
-        let (wt, wtlen) = read_utf8_string(&body[cur..]);
-        will.topic = wt;
-        cur += wtlen;
-        if cur + 2 <= body.len() {
-            let wpl = u16::from_be_bytes([body[cur], body[cur + 1]]) as usize;
-            cur += 2;
-            if cur + wpl <= body.len() {
-                will.payload = &body[cur..cur + wpl];
-                cur += wpl;
-            }
-        }
-        info.will = Some(will);
+        info.will = Some(WillInfo {
+            qos: will_qos,
+            retain: u8::from(will_retain),
+            topic,
+            payload,
+            delay_s,
+        });
     }
+    if flags & CONNECT_FLAG_USERNAME != 0 {
+        info.username = c.field().ok_or_else(malformed)?;
+    }
+    if flags & CONNECT_FLAG_PASSWORD != 0 {
+        c.field().ok_or_else(malformed)?;
+    }
+    Ok(info)
+}
 
-    if (flags & CONNECT_FLAG_USERNAME) != 0 && cur < body.len() {
-        let (un, un_len) = read_utf8_string(&body[cur..]);
-        info.username = un;
-        cur += un_len;
+/// The client id made from `minted`.
+fn minted_id(minted: u64) -> [u8; MINTED_LEN] {
+    let mut id = [0u8; MINTED_LEN];
+    let (prefix, hex) = id.split_at_mut(MINTED_PREFIX.len());
+    prefix.copy_from_slice(MINTED_PREFIX);
+    for (i, d) in hex.iter_mut().enumerate() {
+        let n = (minted >> (60 - 4 * i)) as u8 & 0x0F;
+        *d = if n < 10 { b'0' + n } else { b'a' + n - 10 };
     }
-    let _ = cur;
-    info
+    id
 }
 
 // ── Module entrypoints ────────────────────────────────────────────────────
@@ -853,6 +896,8 @@ pub fn init(s: &mut Mqtt) {
         s.conns[i] = ConnCtx::zero();
     }
     s.slot_by_conn = [0; CONN_ID_SPACE];
+    s.wake = [0; MAX_CONNS / 64];
+    s.wake_n = 0;
     for i in 0..BIG_POOL {
         s.big_owner[i] = 0;
         s.big_free[i] = i as u16;
@@ -913,54 +958,83 @@ fn encode_mqtt_frame(out: &mut [u8], pkt_type: u8, flags: u8, body: &[u8]) -> us
     total
 }
 
-/// Reshape an MQTT-3.1.1-style ack body for MQTT 5. Session_processor
-/// emits these in the 3.1.1 shape (CONNACK: `[ack_flags][reason]`,
-/// SUBACK: `[packet_id][reason_codes...]`, UNSUBACK: `[packet_id]`);
-/// MQTT 5 §3.2.2.3 / §3.9.2 / §3.11.2 require an additional empty
-/// properties varint, and §3.11.3 also adds a per-topic reason code to
-/// UNSUBACK that the 3.1.1 wire shape doesn't have. Returns the bytes
-/// written to `out`, or 0 on overflow / bad body.
-fn splice_mqtt5_ack(out: &mut [u8], pkt_type: u8, body: &[u8]) -> usize {
-    if body.len() < 2 {
+/// A session's answer in the client's version, into `out`. They arrive as
+/// CONNACK: `[ack_flags][reason]`, SUBACK and UNSUBACK:
+/// `[packet_id][reason code per filter]`, with MQTT 5's reasons. `minted` is
+/// the client id this codec gave the client, if it has to be told one.
+/// Returns the bytes written to `out`, or 0 on overflow / bad body.
+fn shape_ack(out: &mut [u8], pkt_type: u8, version: u8, body: &[u8], minted: u64) -> usize {
+    let Some((head, codes)) = body.split_at_checked(2) else {
         return 0;
-    }
-    if pkt_type == PKT_CONNACK {
-        // `[ack_flags][reason]`, then the properties: Maximum Packet Size
-        // (0x27, MQTT 5 §3.2.2.3.6) — the largest packet whose PUBLISH the
-        // broker can always commit (`wire::MQTT5_MAX_PACKET`). A larger one
-        // is answered Packet too large.
-        let total = 2 + 1 + CONNACK_PROPS_LEN;
-        if total > out.len() {
-            return 0;
+    };
+    let mut n = 0usize;
+    let mut put = |b: &[u8]| {
+        if let Some(to) = out.get_mut(n..n + b.len()) {
+            to.copy_from_slice(b);
         }
-        out[0..2].copy_from_slice(&body[..2]);
-        out[2] = CONNACK_PROPS_LEN as u8;
-        out[3] = PROP_MAXIMUM_PACKET_SIZE;
-        out[4..8].copy_from_slice(&(wire::MQTT5_MAX_PACKET as u32).to_be_bytes());
-        return total;
+        n += b.len();
+    };
+    match (pkt_type, version >= 5) {
+        (PKT_CONNACK, false) => put(&[head[0], connack_code_v3(head[1])]),
+        (PKT_CONNACK, true) => {
+            let reason = v5_reason(head[1]);
+            put(&[head[0], reason]);
+            // Maximum Packet Size (0x27, MQTT 5 §3.2.2.3.6) — the largest
+            // packet whose PUBLISH the broker can always commit
+            // (`wire::MQTT5_MAX_PACKET`); a larger one is answered Packet
+            // too large. Receive Maximum (0x21, §3.2.2.3.3): how many QoS
+            // 1/2 publishes of the client's the broker tracks at once.
+            let assigned = minted != 0 && reason == 0;
+            let id_len = if assigned { 3 + MINTED_LEN } else { 0 };
+            put(&[(CONNACK_PROPS_LEN + id_len) as u8, PROP_MAXIMUM_PACKET_SIZE]);
+            put(&(wire::MQTT5_MAX_PACKET as u32).to_be_bytes());
+            put(&[PROP_RECEIVE_MAXIMUM]);
+            put(&wire::MQTT5_RECEIVE_MAXIMUM.to_be_bytes());
+            if assigned {
+                put(&[PROP_ASSIGNED_CLIENT_ID, 0, MINTED_LEN as u8]);
+                put(&minted_id(minted));
+            }
+        }
+        // No properties, then the codes.
+        (_, true) => {
+            put(head);
+            put(&[0]);
+            put(codes);
+        }
+        (PKT_SUBACK, false) => {
+            put(head);
+            for &c in codes {
+                put(&[if c >= 0x80 { 0x80 } else { c }]);
+            }
+        }
+        (_, false) => put(head),
     }
-    // SUBACK / UNSUBACK: insert `0x00` (props varint)
-    // at body offset 2, shift the rest right.
-    let total = body.len() + 1;
-    if total + 1 > out.len() {
-        return 0;
-    }
-    out[0..2].copy_from_slice(&body[..2]);
-    out[2] = 0;
-    if body.len() > 2 {
-        let tail = body.len() - 2;
-        out[3..3 + tail].copy_from_slice(&body[2..]);
-    }
-    if pkt_type == PKT_UNSUBACK {
-        // MQTT 3.1.1 UNSUBACK has no reason codes — body is just
-        // `[packet_id]`. MQTT 5 §3.11.3 requires one reason code per
-        // unsubscribed topic. session_processor only ever issues
-        // single-topic UNSUBSCRIBEs in the current MQTT path, so a
-        // single 0x00 (Success) is the correct trailer.
-        out[total] = 0;
-        total + 1
+    if n > out.len() {
+        0
     } else {
-        total
+        n
+    }
+}
+
+/// A reason as MQTT 5 writes it: the placement refusals name no code of
+/// their own.
+fn v5_reason(reason: u8) -> u8 {
+    match reason {
+        wire::MQTT_REASON_MOVED => 0x9D,         // Server moved
+        wire::MQTT_REASON_TRY_ELSEWHERE => 0x9C, // Use another server
+        other => other,
+    }
+}
+
+/// The MQTT 3.1.1 CONNACK return code (§3.2.2.3) for a reason.
+fn connack_code_v3(reason: u8) -> u8 {
+    match reason {
+        0 => 0,
+        wire::MQTT_REASON_UNSUPPORTED_VERSION => 1,
+        wire::MQTT_REASON_BAD_CLIENT_ID => 2,
+        0x86 => 4,
+        0x87 => 5,
+        _ => 3,
     }
 }
 
@@ -1234,11 +1308,6 @@ fn strip_user_props_for_v311(out: &mut [u8], flags: u8, body: &[u8]) -> usize {
     p
 }
 
-/// One step of this component.
-///
-/// # Safety
-///
-/// `sys` must point at a live kernel syscall table.
 /// Handle one client record: `[conn_id:u16 LE][tcp chunk]` framed as
 /// MSG_CLIENT_FRAME, or MSG_CONN_CLOSED carrying just the conn id.
 ///
@@ -1246,7 +1315,8 @@ fn strip_user_props_for_v311(out: &mut [u8], flags: u8, body: &[u8]) -> usize {
 /// arrive across several records, or several frames in one. The
 /// per-connection reassembly buffer tracks both cases: every record appends,
 /// and an inner loop pops every complete packet, leaving trailing
-/// partial bytes parked for the next call.
+/// partial bytes parked for the next call. `true` when a packet is held
+/// (`flush_held`).
 ///
 /// # Safety
 ///
@@ -1254,70 +1324,79 @@ fn strip_user_props_for_v311(out: &mut [u8], flags: u8, body: &[u8]) -> usize {
 pub unsafe fn on_frame(s: &mut Mqtt, sys: &SyscallTable, mtype: u8, payload: &[u8]) -> bool {
     // SAFETY: caller guarantees `sys` is live.
     unsafe {
-        // the router component frames each client record as a MSG_CLIENT_FRAME
-        // envelope so records from different conn_ids don't coalesce on the
-        // byte FIFO. Read one envelope per iteration; payload is
-        // `[conn_id:u16 LE][tcp chunk]`.
-        // Stage the record into the conn reassembly path exactly as the
-        // channel read did: `in_buf` holds `[conn_id][tcp chunk]`.
-        let n = payload.len();
-        if n > s.in_buf.len() {
+        let Some((id, chunk)) = payload.split_first_chunk::<CID>() else {
             return false;
-        }
-        s.in_buf[..n].copy_from_slice(payload);
-        if n < CID {
-            return false;
-        }
-
-        let conn_id = u16::from_le_bytes([s.in_buf[0], s.in_buf[1]]);
-
-        // Connection closed: clear this conn's reassembly slot so a
-        // reused conn_id can't inherit a stale partial packet. MQTT
-        // session teardown (will firing, session expiry) stays on the
-        // apply-side keep-alive path — this only resets codec framing.
+        };
+        let conn_id = u16::from_le_bytes(*id);
         if mtype == wire::MSG_CONN_CLOSED {
-            s.release_conn(conn_id);
+            return match s.find_conn(conn_id) {
+                Some(ci) => !conn_gone(s, sys, ci),
+                None => false,
+            };
+        }
+        if chunk.is_empty() {
             return false;
         }
-
-        let chunk_len = n - CID;
-        if chunk_len == 0 {
+        let Some(ci) = s.find_or_create_conn(conn_id) else {
+            // More connections than the codec has slots for.
+            if !request_close(s, sys, conn_id) {
+                s.frames_refused = s.frames_refused.wrapping_add(1);
+            }
+            return false;
+        };
+        if s.conns[ci].phase >= PHASE_ENDED {
             return false;
         }
-        let ci = s.find_or_create_conn(conn_id);
         // Counted as the transport counts them, whatever becomes of them.
-        s.conns[ci].in_bytes = s.conns[ci].in_bytes.wrapping_add(chunk_len as u64);
+        s.conns[ci].in_bytes = s.conns[ci].in_bytes.wrapping_add(chunk.len() as u64);
 
-        // Append this chunk to the conn's reassembly buffer, borrowing
-        // a pooled page when it outgrows the inline bytes. Bail on
-        // overflow — MAX_PACKET is the largest packet we claim to
-        // honour — or when no page is free (`reass_pool_full`); either
-        // way the partial bytes are discarded rather than left
-        // misaligned for the next record.
-        let cur = s.conns[ci].reass_len as usize;
-        if cur + chunk_len > MAX_PACKET {
-            s.parse_errors += 1;
-            s.reass_reset(ci);
-            return false;
-        }
-        if !s.reass_reserve(ci, cur + chunk_len) {
-            s.parse_errors += 1;
-            s.reass_reset(ci);
+        // Append this chunk to the conn's reassembly buffer, borrowing a
+        // pooled page when it outgrows the inline bytes. Past a page is a
+        // client that sends on and on without its CONNACK.
+        let cur = usize::from(s.conns[ci].reass_len);
+        if !s.reass_reserve(ci, cur + chunk.len()) {
             if s.reass_pool_full & 0x1F == 1 {
                 dev_log(sys, 2, b"[mqtt] reass pool full".as_ptr(), 22);
             }
+            end_conn(s, sys, ci, wire::MQTT_REASON_QUOTA);
             return false;
         }
         let (reass, _) = s.reass_ptr(ci);
-        core::ptr::copy_nonoverlapping(s.in_buf.as_ptr().add(CID), reass.add(cur), chunk_len);
-        s.conns[ci].reass_len = (cur + chunk_len) as u16;
+        core::ptr::copy_nonoverlapping(chunk.as_ptr(), reass.add(cur), chunk.len());
+        s.conns[ci].reass_len = (cur + chunk.len()) as u16;
 
-        // Inner loop: drain every complete packet from the buffer. The
-        // packet bytes are staged into `in_buf` so the existing
-        // decode body can address them through `pkt_start` /
-        // `pkt_bytes` unchanged.
-        drain_conn(s, sys, ci, conn_id)
+        // Drain every complete packet from the buffer.
+        drain_conn(s, sys, ci)
     }
+}
+
+/// The transport closed connection `ci`: tell its session and give the slot
+/// up. An anchor that binds connections to workers has told it already
+/// (`anchor::conn_closed`). `false` when the proposal edge refused the
+/// notice: the slot is held, and no record read, until [`flush_held`] lands
+/// it — the next client on this id must not overtake it.
+///
+/// # Safety
+/// `sys` must point at a live kernel syscall table.
+unsafe fn conn_gone(s: &mut Mqtt, sys: &SyscallTable, ci: usize) -> bool {
+    let conn_id = s.conns[ci].conn_id;
+    if s.conns[ci].told != 0 && !s.anchor.is_null() && !super::anchor::enabled(&*s.anchor) {
+        let told = super::anchor::forward_env(
+            &mut *s.anchor,
+            sys,
+            dev_millis(sys),
+            wire::MSG_CONN_CLOSED,
+            &conn_id.to_le_bytes(),
+        );
+        if !told {
+            s.reass_reset(ci);
+            s.conns[ci].phase = PHASE_GONE;
+            s.held_ci = (ci as u16) + 1;
+            return false;
+        }
+    }
+    s.release_conn(conn_id);
+    true
 }
 
 /// A connection the anchor imported (anchor continuity): its CONNECT was
@@ -1329,537 +1408,510 @@ pub unsafe fn on_frame(s: &mut Mqtt, sys: &SyscallTable, mtype: u8, payload: &[u
 /// `false` when the codec has no slot free for it.
 pub fn import_conn(s: &mut Mqtt, conn_id: wire::ConnId, version: u8, in_bytes: u64) -> bool {
     s.release_conn(conn_id);
-    let ci = s.find_or_create_conn(conn_id);
-    // A full table answers with the shared slot, which is not this
-    // connection's to configure.
-    if s.slot_by_conn[conn_id as usize] == 0 {
+    let Some(ci) = s.find_or_create_conn(conn_id) else {
         return false;
-    }
+    };
+    s.conns[ci].phase = PHASE_UP;
+    s.conns[ci].told = 1;
     s.conns[ci].protocol_version = version;
     s.conns[ci].in_bytes = in_bytes;
     true
 }
 
-/// Retry the packet a refused proposal write left at the front of its
-/// connection's reassembly buffer. `true` when nothing is held (the
-/// caller may take new raw bytes); `false` while the edge still
-/// refuses it.
+/// Take up what waits without a new record to prompt it: the packet or the
+/// close notice a refused proposal write left (first), then the connections
+/// in `wake`. `true` when nothing is held (the caller may take new raw
+/// bytes); `false` while the edge still refuses it.
 ///
 /// # Safety
 ///
 /// `sys` must point at a live kernel syscall table.
 pub unsafe fn flush_held(s: &mut Mqtt, sys: &SyscallTable) -> bool {
-    if s.held_ci == 0 {
-        return true;
+    loop {
+        let held = usize::from(core::mem::take(&mut s.held_ci)).checked_sub(1);
+        let Some(ci) = held.or_else(|| s.wake_take()) else {
+            return true;
+        };
+        if ci >= MAX_CONNS || s.conns[ci].active == 0 {
+            continue;
+        }
+        if s.conns[ci].close_owed != 0 {
+            if !request_close(s, sys, s.conns[ci].conn_id) {
+                s.wake_set(ci);
+                return true;
+            }
+            s.conns[ci].close_owed = 0;
+        }
+        let refused = match s.conns[ci].phase {
+            PHASE_GONE => !conn_gone(s, sys, ci),
+            _ => drain_conn(s, sys, ci),
+        };
+        if refused {
+            return false;
+        }
     }
-    let ci = (s.held_ci - 1) as usize;
-    s.held_ci = 0;
-    if ci >= MAX_CONNS || s.conns[ci].active == 0 {
-        return true;
-    }
-    let conn_id = s.conns[ci].conn_id;
-    !drain_conn(s, sys, ci, conn_id)
 }
 
 /// Decode and emit every complete packet at the front of connection
-/// `ci`'s reassembly buffer. Returns `true` when a packet is HELD: the
-/// proposal edge refused it, it is back at the front of the buffer
-/// unchanged, and the caller must stop taking raw bytes until
-/// `flush_held` lands it.
+/// `ci`'s reassembly buffer, up to a CONNECT, whose CONNACK the rest waits
+/// for. Returns `true` when a packet is HELD: the proposal edge refused it,
+/// it is still at the front of the buffer, and the caller must stop taking
+/// raw bytes until `flush_held` lands it. A packet that is not MQTT's ends
+/// the connection.
 ///
 /// # Safety
 ///
 /// `sys` must point at a live kernel syscall table.
-unsafe fn drain_conn(s: &mut Mqtt, sys: &SyscallTable, ci: usize, conn_id: wire::ConnId) -> bool {
+unsafe fn drain_conn(s: &mut Mqtt, sys: &SyscallTable, ci: usize) -> bool {
     unsafe {
+        let conn_id = s.conns[ci].conn_id;
         loop {
-            // A pooled page goes back once the buffer is empty. This
-            // sits at the loop head rather than at the shift below so
-            // a refused proposal can put its packet back on the page
-            // it came from without borrowing again.
+            // A pooled page goes back once the buffer is empty.
             s.reass_release_if_empty(ci);
-            let avail = s.conns[ci].reass_len as usize;
+            let avail = usize::from(s.conns[ci].reass_len);
+            if s.conns[ci].phase >= PHASE_ENDED {
+                return false;
+            }
             // Every packet before what the buffer holds has its delivery
-            // id (a refused one is back in the buffer, its id untaken).
+            // id (a refused one is still in the buffer, its id untaken).
             super::anchor::boundary(
                 &mut *s.anchor,
                 conn_id,
                 s.conns[ci].in_bytes.wrapping_sub(avail as u64),
             );
-            if avail < 2 {
-                break;
+            if avail < 2 || s.conns[ci].phase == PHASE_CONNECTING {
+                return false;
             }
-            let probe_end = (1 + 4).min(avail);
-            let (rem_len_probe, vlen_probe) = decode_varint(&s.reass_bytes(ci)[1..probe_end]);
-            if vlen_probe == 0 {
+            let (rem_len, vlen) = decode_varint(&s.reass_bytes(ci)[1..avail.min(5)]);
+            if vlen == 0 {
                 // Either malformed (varint > 4 bytes) or incomplete.
                 if avail >= 5 {
-                    s.parse_errors += 1;
-                    s.reass_reset(ci);
+                    end_conn(s, sys, ci, wire::MQTT_REASON_MALFORMED);
                 }
-                break;
+                return false;
             }
-            let pkt_size = 1 + vlen_probe + rem_len_probe as usize;
+            let pkt_size = 1 + vlen + rem_len as usize;
             if pkt_size > MAX_PACKET {
-                // A packet this codec will not take whole: the client is
-                // told (Packet too large) and the connection ends — the
-                // bytes still to come are that packet's, not the next one's.
-                s.reass_reset(ci);
-                refuse_too_large(s, sys, ci, conn_id);
-                break;
+                // A packet this codec will not take whole.
+                end_conn(s, sys, ci, wire::MQTT_REASON_PACKET_TOO_LARGE);
+                return false;
             }
             if pkt_size > avail {
-                break;
+                return false;
             }
-
-            // Stage one full packet at in_buf[CID..CID+pkt_size] with
-            // the conn_id (u16 LE) at in_buf[..CID].
-            s.in_buf[..CID].copy_from_slice(&conn_id.to_le_bytes());
             let (reass, _) = s.reass_ptr(ci);
-            core::ptr::copy_nonoverlapping(reass, s.in_buf.as_mut_ptr().add(CID), pkt_size);
-
-            // Shift trailing bytes (possible next packet) down so
-            // the buffer is ready for the next iteration even if
-            // decode `continue`s on error.
-            let remaining = avail - pkt_size;
-            if remaining > 0 {
-                core::ptr::copy(reass.add(pkt_size), reass, remaining);
-            }
-            s.conns[ci].reass_len = remaining as u16;
-
-            let pkt_start = CID;
-            let pkt_bytes = pkt_size;
-
-            // Parse the MQTT fixed header.
-            let pkt_type = s.in_buf[pkt_start] >> 4;
-            let flags = s.in_buf[pkt_start] & 0x0F;
-            let qos = (flags >> 1) & 0x03;
-            let (rem_len, vlen) =
-                decode_varint(&s.in_buf[pkt_start + 1..pkt_start + pkt_bytes.min(5)]);
-            if vlen == 0 {
-                s.parse_errors += 1;
-                continue;
-            }
-            let body_start = pkt_start + 1 + vlen;
-            if body_start + rem_len as usize > pkt_start + pkt_bytes {
-                s.parse_errors += 1;
-                continue;
-            }
-            let body_ptr = s.in_buf.as_ptr().add(body_start);
-            let body = core::slice::from_raw_parts(body_ptr, rem_len as usize);
-
-            let ci = s.find_or_create_conn(conn_id);
-
-            // Build session envelope: [proto=MQTT=0][pkt_type][flags][fields][body]
-            let mut pos = 0usize;
-            s.envelope[pos] = 0;
-            pos += 1; // PROTO_MQTT
-            s.envelope[pos] = pkt_type;
-            pos += 1;
-            s.envelope[pos] = flags;
-            pos += 1;
-
-            let session_msg_type = match pkt_type {
-                PKT_CONNECT => wire::MSG_SESSION_CONNECT,
-                PKT_DISCONNECT => wire::MSG_SESSION_DISCONNECT,
-                _ => wire::MSG_SESSION_PROPOSAL,
-            };
-
-            match pkt_type {
-                PKT_CONNECT => {
-                    let info = parse_connect(body);
-                    s.conns[ci].protocol_version = info.protocol_version;
-                    // The anchor owns the connection's identity (version,
-                    // keep-alive, client-id hash) for as long as it holds
-                    // the transport open (docs/architecture/mqtt_anchor.md).
-                    if !s.anchor.is_null() {
-                        super::anchor::note_connect(
-                            &mut *s.anchor,
-                            conn_id,
-                            info.protocol_version,
-                            info.keep_alive,
-                            info.client_id,
-                        );
+            core::ptr::copy_nonoverlapping(reass, s.in_buf.as_mut_ptr(), pkt_size);
+            let head = s.in_buf[0];
+            let body =
+                core::slice::from_raw_parts(s.in_buf.as_ptr().add(1 + vlen), pkt_size - 1 - vlen);
+            match take_packet(s, sys, ci, head, body) {
+                Took::Held => {
+                    s.held_ci = (ci as u16) + 1;
+                    s.proposals_held = s.proposals_held.wrapping_add(1);
+                    if s.proposals_held & 0x1F == 1 {
+                        dev_log(sys, 2, b"[mqtt] proposal held".as_ptr(), 20);
                     }
-                    // Cap the outbound alias table at both the CONNECT-
-                    // advertised TopicAliasMaximum and the per-conn
-                    // table size — we never issue more aliases than
-                    // the slot count regardless of what the client
-                    // asked for.
-                    // Under anchor continuity no outbound alias is used:
-                    // a production's bytes must be what any anchor
-                    // encodes from it, so a replacement places it exactly.
-                    let continuity = !s.anchor.is_null() && (*s.anchor).continuity != 0;
-                    s.conns[ci].sub_topic_alias_max = if info.protocol_version >= 5 && !continuity {
-                        let cap = MAX_TOPIC_ALIASES_PER_CONN as u16;
-                        info.props.topic_alias_maximum.min(cap)
-                    } else {
-                        0
-                    };
-                    s.conns[ci].sub_alias_next = 0;
-                    // A fresh CONNECT starts from no bindings in either
-                    // direction; the tables go back to the pool and are
-                    // borrowed again on first use.
-                    s.alias_release(ci);
-
-                    // Envelope: [proto_ver][clean_start][keep_alive BE][session_expiry LE]
-                    //           [recv_max LE][cid_len BE][cid][un_len BE][un]
-                    //           [will_flag][if will: qos,retain,delay LE,topic,payload]
-                    if pos + 12 > s.envelope.len() {
-                        continue;
-                    }
-                    s.envelope[pos] = info.protocol_version;
-                    pos += 1;
-                    s.envelope[pos] = info.clean_start;
-                    pos += 1;
-                    s.envelope[pos..pos + 2].copy_from_slice(&info.keep_alive.to_be_bytes());
-                    pos += 2;
-                    s.envelope[pos..pos + 4]
-                        .copy_from_slice(&info.props.session_expiry_s.to_le_bytes());
-                    pos += 4;
-                    s.envelope[pos..pos + 2]
-                        .copy_from_slice(&info.props.receive_maximum.to_le_bytes());
-                    pos += 2;
-                    let cid_len = info.client_id.len().min(256);
-                    if pos + 2 + cid_len > s.envelope.len() {
-                        continue;
-                    }
-                    s.envelope[pos..pos + 2].copy_from_slice(&(cid_len as u16).to_be_bytes());
-                    pos += 2;
-                    s.envelope[pos..pos + cid_len].copy_from_slice(&info.client_id[..cid_len]);
-                    pos += cid_len;
-                    let un_len = info.username.len().min(256);
-                    if pos + 2 + un_len > s.envelope.len() {
-                        continue;
-                    }
-                    s.envelope[pos..pos + 2].copy_from_slice(&(un_len as u16).to_be_bytes());
-                    pos += 2;
-                    s.envelope[pos..pos + un_len].copy_from_slice(&info.username[..un_len]);
-                    pos += un_len;
-                    match info.will {
-                        Some(w) => {
-                            if pos + 7 > s.envelope.len() {
-                                continue;
-                            }
-                            s.envelope[pos] = 1;
-                            pos += 1;
-                            s.envelope[pos] = w.qos;
-                            pos += 1;
-                            s.envelope[pos] = w.retain;
-                            pos += 1;
-                            s.envelope[pos..pos + 4].copy_from_slice(&w.delay_s.to_le_bytes());
-                            pos += 4;
-                            let wt_len = w.topic.len().min(512);
-                            if pos + 2 + wt_len > s.envelope.len() {
-                                continue;
-                            }
-                            s.envelope[pos..pos + 2]
-                                .copy_from_slice(&(wt_len as u16).to_be_bytes());
-                            pos += 2;
-                            s.envelope[pos..pos + wt_len].copy_from_slice(&w.topic[..wt_len]);
-                            pos += wt_len;
-                            let wp_len = w.payload.len().min(2048);
-                            if pos + 2 + wp_len > s.envelope.len() {
-                                continue;
-                            }
-                            s.envelope[pos..pos + 2]
-                                .copy_from_slice(&(wp_len as u16).to_be_bytes());
-                            pos += 2;
-                            s.envelope[pos..pos + wp_len].copy_from_slice(&w.payload[..wp_len]);
-                            pos += wp_len;
-                        }
-                        None => {
-                            s.envelope[pos] = 0;
-                            pos += 1;
-                        }
-                    }
+                    return true;
                 }
-
-                PKT_PUBLISH => {
-                    // [topic_str][if qos>0: packet_id BE][if v5: properties][payload]
-                    let (topic_field, tn_len) = read_utf8_string(body);
-                    if tn_len == 0 {
-                        s.parse_errors += 1;
-                        continue;
-                    }
-                    let mut cur = tn_len;
-                    let packet_id = if qos > 0 && cur + 2 <= body.len() {
-                        let pid = u16::from_be_bytes([body[cur], body[cur + 1]]);
-                        cur += 2;
-                        pid
-                    } else {
-                        0
-                    };
-
-                    let mut mprops = Mqtt5Props::default();
-                    let props_start = cur;
-                    if s.conns[ci].protocol_version >= 5 && cur <= body.len() {
-                        let (props, plen) = parse_properties(&body[cur..]);
-                        mprops = props;
-                        cur += plen;
-                    }
-                    // Capture User Property pairs into a self-delimiting
-                    // block that gets appended to the codec envelope.
-                    // MQTT 3.1.1 has no properties — `up_buf[0] = 0` and
-                    // the apply path sees no user_props (item 6's
-                    // wire-format contract).
-                    let mut up_buf = [0u8; 1 + MAX_USER_PROPS_COUNT
-                        * (2 + MAX_USER_PROP_KEY_LEN + 2 + MAX_USER_PROP_VAL_LEN)];
-                    let up_len = if s.conns[ci].protocol_version >= 5 && cur <= body.len() {
-                        extract_user_props_block(&body[props_start..cur], &mut up_buf)
-                    } else {
-                        up_buf[0] = 0;
-                        1
-                    };
-
-                    // Topic alias resolution (MQTT 5)
-                    let topic_slice: &[u8] = if mprops.topic_alias != 0 {
-                        if !topic_field.is_empty() {
-                            // New binding: cache the mapping. With
-                            // every pooled table held the binding
-                            // cannot be honoured, and a later
-                            // alias-only PUBLISH would resolve to
-                            // nothing, so the packet is a protocol
-                            // error here (`alias_pool_full`).
-                            let Some(table) = s.alias_in_table(ci) else {
-                                s.parse_errors += 1;
-                                if s.alias_pool_full & 0x1F == 1 {
-                                    dev_log(sys, 2, b"[mqtt] alias pool full".as_ptr(), 22);
-                                }
-                                continue;
-                            };
-                            let mut placed = false;
-                            for a in table.iter_mut() {
-                                if a.active == 0 {
-                                    a.alias = mprops.topic_alias;
-                                    let tl = topic_field.len().min(ALIAS_TOPIC_MAX);
-                                    a.topic_len = tl as u16;
-                                    a.topic[..tl].copy_from_slice(&topic_field[..tl]);
-                                    a.active = 1;
-                                    placed = true;
-                                    break;
-                                } else if a.alias == mprops.topic_alias {
-                                    let tl = topic_field.len().min(ALIAS_TOPIC_MAX);
-                                    a.topic_len = tl as u16;
-                                    a.topic[..tl].copy_from_slice(&topic_field[..tl]);
-                                    placed = true;
-                                    break;
-                                }
-                            }
-                            let _ = placed;
-                            topic_field
-                        } else {
-                            // Lookup
-                            let mut resolved: &[u8] = &[];
-                            if let Some(table) = s.alias_in_lookup(ci) {
-                                for a in table.iter() {
-                                    if a.active == 1 && a.alias == mprops.topic_alias {
-                                        let tl = a.topic_len as usize;
-                                        let tp = a.topic.as_ptr();
-                                        resolved = core::slice::from_raw_parts(tp, tl);
-                                        break;
-                                    }
-                                }
-                            }
-                            if !resolved.is_empty() {
-                                s.topic_alias_hits = s.topic_alias_hits.wrapping_add(1);
-                            }
-                            resolved
-                        }
-                    } else {
-                        topic_field
-                    };
-
-                    // Envelope: [packet_id BE][topic_len BE][topic]
-                    //           [user_props_block][payload]
-                    // user_props_block is `[count:u8][per prop: key_len BE,
-                    // key, val_len BE, val]`; the apply-side parses it
-                    // back out before payload starts.
-                    if pos + 4 + topic_slice.len() + up_len > s.envelope.len() {
-                        continue;
-                    }
-                    s.envelope[pos..pos + 2].copy_from_slice(&packet_id.to_be_bytes());
-                    pos += 2;
-                    let tl = topic_slice.len().min(1024);
-                    s.envelope[pos..pos + 2].copy_from_slice(&(tl as u16).to_be_bytes());
-                    pos += 2;
-                    s.envelope[pos..pos + tl].copy_from_slice(&topic_slice[..tl]);
-                    pos += tl;
-                    s.envelope[pos..pos + up_len].copy_from_slice(&up_buf[..up_len]);
-                    pos += up_len;
-                    let payload = if cur < body.len() {
-                        &body[cur..]
-                    } else {
-                        &[][..]
-                    };
-                    let pe = pos + payload.len();
-                    if pe > s.envelope.len() {
-                        continue;
-                    }
-                    s.envelope[pos..pe].copy_from_slice(payload);
-                    pos = pe;
-                    if qos == 2 {
-                        s.qos2_packets = s.qos2_packets.wrapping_add(1);
-                    }
-                    if s.conns[ci].protocol_version >= 5 {
-                        s.mqtt5_publishes = s.mqtt5_publishes.wrapping_add(1);
-                    }
+                Took::Bad(reason) => {
+                    end_conn(s, sys, ci, reason);
+                    return false;
                 }
-
-                PKT_SUBSCRIBE => {
-                    if body.len() < 2 {
-                        continue;
-                    }
-                    let packet_id = u16::from_be_bytes([body[0], body[1]]);
-                    let mut cur = 2usize;
-                    if s.conns[ci].protocol_version >= 5 {
-                        let (_, plen) = parse_properties(&body[cur..]);
-                        if plen == 0 {
-                            s.parse_errors += 1;
-                            continue;
-                        }
-                        cur += plen;
-                    }
-                    let (topic, tn_len) = read_utf8_string(&body[cur..]);
-                    if tn_len == 0 {
-                        continue;
-                    }
-                    cur += tn_len;
-                    if cur >= body.len() {
-                        continue;
-                    }
-                    let req_qos = body[cur] & 0x03;
-                    if pos + 5 + topic.len() > s.envelope.len() {
-                        continue;
-                    }
-                    s.envelope[pos..pos + 2].copy_from_slice(&packet_id.to_be_bytes());
-                    pos += 2;
-                    s.envelope[pos] = req_qos;
-                    pos += 1;
-                    let tl = topic.len().min(1024);
-                    s.envelope[pos..pos + 2].copy_from_slice(&(tl as u16).to_be_bytes());
-                    pos += 2;
-                    s.envelope[pos..pos + tl].copy_from_slice(&topic[..tl]);
-                    pos += tl;
-                }
-
-                PKT_UNSUBSCRIBE => {
-                    if body.len() < 2 {
-                        continue;
-                    }
-                    let packet_id = u16::from_be_bytes([body[0], body[1]]);
-                    let mut cur = 2usize;
-                    if s.conns[ci].protocol_version >= 5 {
-                        let (_, plen) = parse_properties(&body[cur..]);
-                        if plen == 0 {
-                            s.parse_errors += 1;
-                            continue;
-                        }
-                        cur += plen;
-                    }
-                    let (topic, tn_len) = read_utf8_string(&body[cur..]);
-                    if tn_len == 0 {
-                        continue;
-                    }
-                    if pos + 5 + topic.len() > s.envelope.len() {
-                        continue;
-                    }
-                    s.envelope[pos..pos + 2].copy_from_slice(&packet_id.to_be_bytes());
-                    pos += 2;
-                    s.envelope[pos] = 0;
-                    pos += 1;
-                    let tl = topic.len().min(1024);
-                    s.envelope[pos..pos + 2].copy_from_slice(&(tl as u16).to_be_bytes());
-                    pos += 2;
-                    s.envelope[pos..pos + tl].copy_from_slice(&topic[..tl]);
-                    pos += tl;
-                }
-
-                PKT_PUBACK | PKT_PUBREC | PKT_PUBREL | PKT_PUBCOMP => {
-                    if body.len() < 2 {
-                        continue;
-                    }
-                    s.envelope[pos..pos + 2].copy_from_slice(&body[..2]);
-                    pos += 2;
-                }
-
-                PKT_PINGREQ => {
-                    // The anchor decides (`anchor::pingreq`): with a worker
-                    // authoritative it is answered here and forwarded as a
-                    // liveness mark, so the worker's keep-alive sweep sees
-                    // a client that only pings; with none it is answered
-                    // only under the route's liveness-only policy, and
-                    // otherwise the PINGRESP is owed until one is.
-                    let answer = s.anchor.is_null()
-                        || super::anchor::pingreq(&mut *s.anchor, sys, dev_millis(sys), conn_id);
-                    if answer {
-                        let ping = [(PKT_PINGRESP << 4), 0u8];
-                        if !write_conn_frame(sys, s.out_frames, conn_id, &ping) {
-                            s.frames_refused = s.frames_refused.wrapping_add(1);
-                        }
-                        s.packets_encoded += 1;
-                    }
-                    continue;
-                }
-
-                _ => {
-                    // Forward raw body for other packet types
-                    let end = pos + body.len();
-                    if end > s.envelope.len() {
-                        continue;
-                    }
-                    s.envelope[pos..end].copy_from_slice(body);
-                    pos = end;
-                }
-            }
-
-            if !write_proposal(s, sys, conn_id, session_msg_type, pos) {
-                // Refused. A dropped PUBLISH is one the client never
-                // hears back about, so the packet goes back to the
-                // front of the reassembly buffer — `in_buf` still holds
-                // it verbatim — and the connection is marked held. The
-                // packet and remainder were in this buffer together
-                // before the drain and the page (if any) is still held,
-                // so the reserve cannot fail; the guard only keeps a
-                // capacity slip from writing past the inline bytes.
-                let rem = s.conns[ci].reass_len as usize;
-                if !s.reass_reserve(ci, rem + pkt_size) {
-                    s.parse_errors += 1;
+                Took::Ended => {
                     s.reass_reset(ci);
                     return false;
                 }
-                let (reass, _) = s.reass_ptr(ci);
-                core::ptr::copy(reass, reass.add(pkt_size), rem);
-                core::ptr::copy_nonoverlapping(s.in_buf.as_ptr().add(CID), reass, pkt_size);
-                s.conns[ci].reass_len = (rem + pkt_size) as u16;
-                s.held_ci = (ci + 1) as u16;
-                s.proposals_held = s.proposals_held.wrapping_add(1);
-                if s.proposals_held & 0x1F == 1 {
-                    dev_log(sys, 2, b"[mqtt] proposal held".as_ptr(), 20);
-                }
-                return true;
-            }
-            s.packets_decoded += 1;
-            if pkt_type == PKT_DISCONNECT {
-                // The client is done with the connection (MQTT 3.1.1
-                // §3.14.4, MQTT 5 §3.14.4: the server closes it if the
-                // client has not). Closing it here, behind the DISCONNECT
-                // already handed on, releases the transport's slot now
-                // rather than when the client's own close is noticed.
-                if !write_conn_frame_with_mtype(
-                    sys,
-                    s.out_frames,
-                    conn_id,
-                    wire::MSG_CONN_CLOSE_REQUEST,
-                    &[],
-                ) {
-                    s.frames_refused = s.frames_refused.wrapping_add(1);
+                Took::Done => {
+                    let rest = avail - pkt_size;
+                    core::ptr::copy(reass.add(pkt_size), reass, rest);
+                    s.conns[ci].reass_len = rest as u16;
                 }
             }
-        } // end inner reassembly-drain loop
-        s.reass_release_if_empty(ci);
-        false
+        }
     }
+}
+
+/// What became of a packet.
+enum Took {
+    Done,
+    /// The proposal edge had no room for it.
+    Held,
+    /// The connection ends, for this reason.
+    Bad(u8),
+    /// It was the connection's last, and it is closing.
+    Ended,
+}
+
+/// The envelope being built in `Mqtt::envelope`.
+struct Env<'a> {
+    buf: &'a mut [u8; MAX_PACKET],
+    len: usize,
+    over: bool,
+}
+
+impl Env<'_> {
+    fn put(&mut self, b: &[u8]) {
+        match self.buf.get_mut(self.len..self.len + b.len()) {
+            Some(to) if !self.over => {
+                to.copy_from_slice(b);
+                self.len += b.len();
+            }
+            _ => self.over = true,
+        }
+    }
+    /// `[len:u16 BE][b]`.
+    fn field(&mut self, b: &[u8]) {
+        self.put(&(b.len() as u16).to_be_bytes());
+        self.put(b);
+    }
+}
+
+/// Decode one packet of connection `ci`, its first byte `head`, and hand it
+/// on: `[proto=MQTT=0][pkt_type][flags]` and the packet's fields.
+///
+/// # Safety
+/// `sys` must point at a live kernel syscall table.
+unsafe fn take_packet(s: &mut Mqtt, sys: &SyscallTable, ci: usize, head: u8, body: &[u8]) -> Took {
+    const MALFORMED: Took = Took::Bad(wire::MQTT_REASON_MALFORMED);
+    const PROTOCOL: Took = Took::Bad(wire::MQTT_REASON_PROTOCOL_ERROR);
+    let (pkt_type, flags) = (head >> 4, head & 0x0F);
+    let version = s.conns[ci].protocol_version;
+    if (pkt_type == PKT_CONNECT) != (s.conns[ci].phase == PHASE_NEW) {
+        // Its first packet, and only its first, is CONNECT.
+        return PROTOCOL;
+    }
+    // The flags of every packet but PUBLISH are fixed (MQTT 3.1.1 §2.2.2);
+    // MQTT 3.1 also marks a resent one.
+    let fixed = match pkt_type {
+        PKT_PUBLISH => flags,
+        PKT_PUBREL | PKT_SUBSCRIBE | PKT_UNSUBSCRIBE => 0x02,
+        _ => 0,
+    };
+    let given = if version == 3 && pkt_type != PKT_PUBLISH {
+        flags & !0x08
+    } else {
+        flags
+    };
+    if given != fixed {
+        return MALFORMED;
+    }
+    let mut c = Cut { b: body };
+    let mut env = Env {
+        // SAFETY: nothing called below while `env` lives touches the
+        // envelope but through it.
+        buf: unsafe { &mut *core::ptr::addr_of_mut!(s.envelope) },
+        len: 0,
+        over: false,
+    };
+    env.put(&[0, pkt_type, flags]); // PROTO_MQTT
+    let mut msg_type = wire::MSG_SESSION_PROPOSAL;
+    match pkt_type {
+        PKT_CONNECT => {
+            msg_type = wire::MSG_SESSION_CONNECT;
+            let mut info = match parse_connect(body) {
+                Ok(info) => info,
+                Err(e) => {
+                    // SAFETY: caller guarantees `sys` is live.
+                    unsafe { refuse_connect(s, sys, ci, e) };
+                    return Took::Ended;
+                }
+            };
+            // Under anchor continuity a connection's packets and answers
+            // must decode and encode alike on any anchor: no client id is
+            // made up, the session making do with the connection's own.
+            // SAFETY: the composite's anchor lives as long as this does.
+            let continuity = !s.anchor.is_null() && unsafe { (*s.anchor).continuity } != 0;
+            let minted = if info.client_id.is_empty() && !continuity {
+                let mut r = [0u8; 8];
+                // SAFETY: caller guarantees `sys` is live.
+                if unsafe { super::dev_csprng_fill(sys, r.as_mut_ptr(), r.len()) } < 0 {
+                    return Took::Bad(wire::MQTT_REASON_UNAVAILABLE);
+                }
+                u64::from_le_bytes(r) | 1
+            } else {
+                0
+            };
+            let id = minted_id(minted);
+            if minted != 0 {
+                info.client_id = &id;
+            }
+            let v5 = info.protocol_version >= 5;
+            let conn = &mut s.conns[ci];
+            conn.protocol_version = info.protocol_version;
+            conn.minted = if v5 { minted } else { 0 };
+            // Cap the outbound alias table at both the CONNECT-advertised
+            // TopicAliasMaximum and the per-conn table size — we never
+            // issue more aliases than the slot count regardless of what
+            // the client asked for.
+            // Under anchor continuity no outbound alias is used: a
+            // production's bytes must be what any anchor encodes from it,
+            // so a replacement places it exactly.
+            conn.sub_topic_alias_max = if v5 && !continuity {
+                info.props
+                    .topic_alias_maximum
+                    .min(MAX_TOPIC_ALIASES_PER_CONN as u16)
+            } else {
+                0
+            };
+            // The anchor owns the connection's identity (version,
+            // keep-alive, client-id hash) for as long as it holds the
+            // transport open (docs/architecture/mqtt_anchor.md).
+            if !s.anchor.is_null() {
+                super::anchor::note_connect(
+                    // SAFETY: as above.
+                    unsafe { &mut *s.anchor },
+                    s.conns[ci].conn_id,
+                    info.protocol_version,
+                    info.keep_alive,
+                    info.client_id,
+                );
+            }
+            // [proto_ver][clean_start][keep_alive BE][session_expiry LE]
+            // [recv_max LE][cid_len BE][cid][un_len BE][un]
+            // [will_flag][if will: qos,retain,delay LE,topic,payload]
+            env.put(&[info.protocol_version, u8::from(info.clean_start)]);
+            env.put(&info.keep_alive.to_be_bytes());
+            env.put(&info.props.session_expiry_s.unwrap_or(0).to_le_bytes());
+            env.put(&info.props.receive_maximum.unwrap_or(0).to_le_bytes());
+            env.field(info.client_id);
+            // Nothing reads it yet.
+            env.field(&info.username[..info.username.len().min(256)]);
+            match info.will {
+                Some(w) => {
+                    env.put(&[1, w.qos, w.retain]);
+                    env.put(&w.delay_s.to_le_bytes());
+                    env.field(w.topic);
+                    env.field(w.payload);
+                }
+                None => env.put(&[0]),
+            }
+        }
+
+        PKT_PUBLISH => {
+            // [topic][if qos>0: packet_id BE][if v5: properties][payload]
+            let qos = (flags >> 1) & 0x03;
+            if qos == 3 {
+                return MALFORMED;
+            }
+            let Some(given) = c.field() else {
+                return MALFORMED;
+            };
+            let packet_id = if qos > 0 {
+                match c.be16() {
+                    Some(0) => return PROTOCOL,
+                    Some(v) => v,
+                    None => return MALFORMED,
+                }
+            } else {
+                0
+            };
+            // User Property pairs go on as a self-delimiting block:
+            // `[count:u8][per prop: key_len BE, key, val_len BE, val]`,
+            // empty for MQTT 3.1.1.
+            let mut up_buf = [0u8; 1 + MAX_USER_PROPS_COUNT
+                * (2 + MAX_USER_PROP_KEY_LEN + 2 + MAX_USER_PROP_VAL_LEN)];
+            let mut up_len = 1;
+            let mut alias = None;
+            if version >= 5 {
+                let at = c.b;
+                let Some(p) = c.props() else {
+                    return MALFORMED;
+                };
+                alias = p.topic_alias;
+                up_len = extract_user_props_block(at, &mut up_buf);
+            }
+            let mut known = [0u8; ALIAS_TOPIC_MAX];
+            let topic = match alias {
+                Some(a) if given.is_empty() => match resolve_alias(s, ci, a, &mut known) {
+                    Some(n) => &known[..n],
+                    None => return PROTOCOL,
+                },
+                Some(a) => {
+                    if !bind_alias(s, ci, a, given) {
+                        return Took::Bad(wire::MQTT_REASON_BAD_TOPIC_ALIAS);
+                    }
+                    given
+                }
+                None => given,
+            };
+            if topic.len() > TOPIC_MAX || !wire::mqtt_topic_valid(topic) {
+                return Took::Bad(wire::MQTT_REASON_BAD_TOPIC);
+            }
+            // [packet_id BE][topic_len BE][topic][user_props_block][payload]
+            env.put(&packet_id.to_be_bytes());
+            env.field(topic);
+            env.put(&up_buf[..up_len]);
+            env.put(c.b);
+        }
+
+        PKT_SUBSCRIBE | PKT_UNSUBSCRIBE => {
+            // [packet_id BE][if v5: properties] then [filter][options], an
+            // UNSUBSCRIBE's without options.
+            let packet_id = match c.be16() {
+                Some(0) => return PROTOCOL,
+                Some(v) => v,
+                None => return MALFORMED,
+            };
+            if version >= 5 && c.props().is_none() {
+                return MALFORMED;
+            }
+            if c.b.is_empty() {
+                return PROTOCOL;
+            }
+            // [packet_id BE] then [qos][filter_len BE][filter].
+            env.put(&packet_id.to_be_bytes());
+            while !c.b.is_empty() {
+                let Some(filter) = c.field() else {
+                    return MALFORMED;
+                };
+                let mut qos = 0;
+                if pkt_type == PKT_SUBSCRIBE {
+                    // MQTT 5 has three more options, and two reserved bits.
+                    let reserved = if version >= 5 { 0xC0 } else { 0xFC };
+                    match c.u8() {
+                        Some(o) if o & reserved == 0 && o & 0x03 != 3 && o & 0x30 != 0x30 => {
+                            qos = o & 0x03;
+                        }
+                        _ => return MALFORMED,
+                    }
+                }
+                env.put(&[qos]);
+                env.field(filter);
+            }
+        }
+
+        PKT_PUBACK | PKT_PUBREC | PKT_PUBREL | PKT_PUBCOMP => {
+            let Some(packet_id) = c.be16() else {
+                return MALFORMED;
+            };
+            env.put(&packet_id.to_be_bytes());
+        }
+
+        PKT_PINGREQ => {
+            // The anchor decides (`anchor::pingreq`): with a worker
+            // authoritative it is answered here and forwarded as a
+            // liveness mark, so the worker's keep-alive sweep sees
+            // a client that only pings; with none it is answered
+            // only under the route's liveness-only policy, and
+            // otherwise the PINGRESP is owed until one is.
+            let conn_id = s.conns[ci].conn_id;
+            // SAFETY: caller guarantees `sys` is live, and the anchor lives
+            // as long as this does.
+            unsafe {
+                let answer = s.anchor.is_null()
+                    || super::anchor::pingreq(&mut *s.anchor, sys, dev_millis(sys), conn_id);
+                if answer {
+                    let ping = [(PKT_PINGRESP << 4), 0u8];
+                    if !write_conn_frame(sys, s.out_frames, conn_id, &ping) {
+                        s.frames_refused = s.frames_refused.wrapping_add(1);
+                    }
+                    s.packets_encoded += 1;
+                }
+            }
+            return Took::Done;
+        }
+
+        PKT_DISCONNECT => {
+            msg_type = wire::MSG_SESSION_DISCONNECT;
+            // MQTT 5: [reason][properties], either left out when empty.
+            // Handed on as [reason][has_expiry][session_expiry LE].
+            let reason = c.u8().unwrap_or(0);
+            let expiry = if version >= 5 && !c.b.is_empty() {
+                match c.props() {
+                    Some(p) => p.session_expiry_s,
+                    None => return MALFORMED,
+                }
+            } else {
+                None
+            };
+            env.put(&[reason, u8::from(expiry.is_some())]);
+            env.put(&expiry.unwrap_or(0).to_le_bytes());
+        }
+
+        // A server's packet, or AUTH, which no CONNECT here allows.
+        _ => return PROTOCOL,
+    }
+    if env.over {
+        return Took::Bad(wire::MQTT_REASON_PACKET_TOO_LARGE);
+    }
+
+    let (conn_id, len) = (s.conns[ci].conn_id, env.len);
+    // Refused, it stays at the front of the reassembly buffer: a dropped
+    // PUBLISH is one the client never hears back about.
+    // SAFETY: caller guarantees `sys` is live.
+    if !unsafe { write_proposal(s, sys, conn_id, msg_type, len) } {
+        return Took::Held;
+    }
+    s.packets_decoded += 1;
+    match pkt_type {
+        PKT_CONNECT => {
+            s.conns[ci].phase = PHASE_CONNECTING;
+            s.conns[ci].told = 1;
+        }
+        PKT_PUBLISH => {
+            if flags & 0x06 == 0x04 {
+                s.qos2_packets = s.qos2_packets.wrapping_add(1);
+            }
+            if version >= 5 {
+                s.mqtt5_publishes = s.mqtt5_publishes.wrapping_add(1);
+            }
+        }
+        PKT_DISCONNECT => {
+            // The client is done with the connection (MQTT 3.1.1 §3.14.4,
+            // MQTT 5 §3.14.4: the server closes it if the client has not).
+            // Closing it here, behind the DISCONNECT already handed on,
+            // releases the transport's slot now rather than when the
+            // client's own close is noticed.
+            // SAFETY: caller guarantees `sys` is live.
+            unsafe { close_conn(s, sys, ci) };
+            return Took::Ended;
+        }
+        _ => {}
+    }
+    Took::Done
+}
+
+/// Remember `topic` as connection `ci`'s alias `alias` (MQTT 5 §3.3.2.3.4).
+/// `false` for one that cannot be: 0, a topic longer than a table holds, or
+/// no room.
+fn bind_alias(s: &mut Mqtt, ci: usize, alias: u16, topic: &[u8]) -> bool {
+    if alias == 0 || topic.len() > ALIAS_TOPIC_MAX {
+        return false;
+    }
+    let Some(table) = s.alias_in_table(ci) else {
+        return false;
+    };
+    let at = table
+        .iter()
+        .position(|a| a.active == 1 && a.alias == alias)
+        .or_else(|| table.iter().position(|a| a.active == 0));
+    let Some(a) = at.and_then(|i| table.get_mut(i)) else {
+        return false;
+    };
+    a.alias = alias;
+    a.active = 1;
+    a.topic_len = topic.len() as u16;
+    for (d, v) in a.topic.iter_mut().zip(topic) {
+        *d = *v;
+    }
+    true
+}
+
+/// The topic connection `ci` bound to `alias`, into `out`.
+fn resolve_alias(
+    s: &mut Mqtt,
+    ci: usize,
+    alias: u16,
+    out: &mut [u8; ALIAS_TOPIC_MAX],
+) -> Option<usize> {
+    let a = s
+        .alias_in_lookup(ci)?
+        .iter()
+        .find(|a| a.active == 1 && a.alias == alias)?;
+    *out = a.topic;
+    let n = usize::from(a.topic_len).min(ALIAS_TOPIC_MAX);
+    s.topic_alias_hits = s.topic_alias_hits.wrapping_add(1);
+    Some(n)
 }
 
 /// Encode one session response into MQTT frames on `out_frames`.
@@ -1902,84 +1954,36 @@ pub unsafe fn on_response(s: &mut Mqtt, sys: &SyscallTable, payload: &[u8]) -> b
         // Other packet types (CONNACK, SUBACK, PUBACK, PUBREC,
         // PUBREL, PUBCOMP, UNSUBACK) keep the bare 3.1.1
         // encoder unchanged.
-        let ci_resp = s.find_or_create_conn(conn_id);
+        let Some(ci_resp) = s.find_conn(conn_id) else {
+            return true;
+        };
+        // For a client that went away, or was never let in: nothing more
+        // is written on a connection the broker has ended.
+        if !matches!(s.conns[ci_resp].phase, PHASE_CONNECTING | PHASE_UP) {
+            return true;
+        }
         let proto_v = s.conns[ci_resp].protocol_version;
 
-        // Translate the placement refusals into this connection's
-        // version. `session_processor` knows the session is served
-        // elsewhere; only the codec knows how to say so, because the
-        // same condition is `0x9D`/`0x9C` in v5 and `0x03` in 3.1.1 —
-        // and `0x03` in v5 means "Malformed Packet", so passing one
-        // literal through would misinform half the clients.
-        // A server-initiated DISCONNECT exists ONLY in v5. It is how a
-        // node tells a client its session has moved: the client
-        // reconnects, meets the CONNECT redirect, and lands on the new
-        // owner with `session_present = 1` — session state is
-        // REPLICATED, so nothing is lost by reconnecting. 3.1.1 has no
-        // such packet; its remedy is closing the socket, which needs a
-        // primitive that does not exist yet, so the frame is DROPPED
-        // rather than encoded as bytes the client would read as a
-        // malformed packet.
+        // The session ends the connection: its client connected again, or
+        // its session has moved, or it did what the broker cannot take.
+        // MQTT 5 has a DISCONNECT to say why; MQTT 3.1.1 has none, and
+        // closing is all it offers. The client reconnects, and where its
+        // session is another node's meets the CONNECT redirect.
         if pkt_type == PKT_DISCONNECT {
-            if body.is_empty() {
+            let Some(&reason) = body.first() else {
                 return true;
-            }
-            if body[0] == wire::MQTT_REASON_PACKET_TOO_LARGE {
-                // A PUBLISH the broker cannot commit: refused for its size,
-                // in either version.
-                refuse_too_large(s, sys, ci_resp, conn_id);
-                return true;
-            }
-            if proto_v < 5 {
-                // 3.1.1 has no server DISCONNECT, so the only way to
-                // tell this client its session moved is to close the
-                // socket — it then reconnects and meets the CONNECT
-                // redirect. Encoding a v5 DISCONNECT here instead would
-                // put bytes on the wire a 3.1.1 client reads as a
-                // malformed packet.
-                if !write_conn_frame_with_mtype(
-                    sys,
-                    s.out_frames,
-                    conn_id,
-                    wire::MSG_CONN_CLOSE_REQUEST,
-                    &[],
-                ) {
-                    s.frames_refused = s.frames_refused.wrapping_add(1);
-                }
-                return true;
-            }
-            let reason = match body[0] {
-                wire::MQTT_REASON_MOVED => 0x9Du8,         // Server moved
-                wire::MQTT_REASON_TRY_ELSEWHERE => 0x9Cu8, // Use another server
-                other => other,
             };
-            let n = encode_mqtt_frame(&mut s.frame, PKT_DISCONNECT, 0, &[reason]);
-            return n == 0 || write_placed(s, sys, conn_id, n);
+            let n = disconnect_frame(s, ci_resp, reason);
+            if n != 0 && !write_placed(s, sys, conn_id, n) {
+                return false;
+            }
+            if reason == wire::MQTT_REASON_PACKET_TOO_LARGE {
+                note_too_large(s, sys);
+            }
+            close_conn(s, sys, ci_resp);
+            return true;
         }
-
-        let mut retarget = [0u8; 2];
-        let body = if pkt_type == PKT_CONNACK
-            && body.len() >= 2
-            && matches!(
-                body[1],
-                wire::MQTT_REASON_MOVED | wire::MQTT_REASON_TRY_ELSEWHERE
-            ) {
-            retarget[0] = body[0];
-            retarget[1] = if proto_v >= 5 {
-                if body[1] == wire::MQTT_REASON_MOVED {
-                    0x9D // Server moved
-                } else {
-                    0x9C // Use another server
-                }
-            } else {
-                0x03 // Server unavailable — 3.1.1's only refusal
-            };
-            &retarget[..]
-        } else {
-            body
-        };
-        let needs_v5_props_splice =
-            proto_v >= 5 && matches!(pkt_type, PKT_CONNACK | PKT_SUBACK | PKT_UNSUBACK,);
+        let is_ack = matches!(pkt_type, PKT_CONNACK | PKT_SUBACK | PKT_UNSUBACK);
         let frame_len = if pkt_type == PKT_PUBLISH && proto_v >= 5 {
             let alias_max = s.conns[ci_resp].sub_topic_alias_max;
             // With no table (none needed, or the pool exhausted) the
@@ -2005,13 +2009,14 @@ pub unsafe fn on_response(s: &mut Mqtt, sys: &SyscallTable, payload: &[u8]) -> b
             } else {
                 encode_mqtt_frame(&mut s.frame, pkt_type, flags, &stripped[..n])
             }
-        } else if needs_v5_props_splice {
-            let mut spliced = [0u8; RESP_BUF];
-            let n = splice_mqtt5_ack(&mut spliced, pkt_type, body);
+        } else if is_ack {
+            let mut shaped = [0u8; RESP_BUF];
+            let minted = s.conns[ci_resp].minted;
+            let n = shape_ack(&mut shaped, pkt_type, proto_v, body, minted);
             if n == 0 {
                 0
             } else {
-                encode_mqtt_frame(&mut s.frame, pkt_type, flags, &spliced[..n])
+                encode_mqtt_frame(&mut s.frame, pkt_type, flags, &shaped[..n])
             }
         } else {
             encode_mqtt_frame(&mut s.frame, pkt_type, flags, body)
@@ -2025,23 +2030,22 @@ pub unsafe fn on_response(s: &mut Mqtt, sys: &SyscallTable, payload: &[u8]) -> b
         }
         dev_log(sys, 3, b"[mqtt] resp -> peer".as_ptr(), 19);
         s.packets_encoded += 1;
-        // A CONNACK that refuses the connection is the last thing the
-        // server sends on it: MQTT 3.1.1 §3.2.2.3 and MQTT 5 §3.2.2.2 both
-        // require the server then close it. The close follows the CONNACK
-        // on the same edge, and the transport writes queued bytes before
-        // closing, so the client reads the refusal first.
-        if pkt_type == PKT_CONNACK
-            && body.len() >= 2
-            && body[1] != 0
-            && !write_conn_frame_with_mtype(
-                sys,
-                s.out_frames,
-                conn_id,
-                wire::MSG_CONN_CLOSE_REQUEST,
-                &[],
-            )
-        {
-            s.frames_refused = s.frames_refused.wrapping_add(1);
+        if pkt_type == PKT_CONNACK {
+            if body.get(1).is_some_and(|&reason| reason != 0) {
+                // A CONNACK that refuses the connection is the last thing
+                // the server sends on it: MQTT 3.1.1 §3.2.2.3 and MQTT 5
+                // §3.2.2.2 both require the server then close it. The
+                // close follows the CONNACK on the same edge, and the
+                // transport writes queued bytes before closing, so the
+                // client reads the refusal first.
+                close_conn(s, sys, ci_resp);
+            } else {
+                s.conns[ci_resp].phase = PHASE_UP;
+                if s.conns[ci_resp].reass_len != 0 {
+                    // Its packets behind the CONNECT go next step.
+                    s.wake_set(ci_resp);
+                }
+            }
         }
         true
     }
@@ -2072,16 +2076,48 @@ unsafe fn write_placed(s: &mut Mqtt, sys: &SyscallTable, conn_id: u16, frame_len
     true
 }
 
-/// End connection `conn_id` (slot `ci`) for a packet too large to process.
-/// An MQTT 5 client is sent DISCONNECT with Packet too large (0x95) first
-/// (MQTT 5 §3.14.2.1); then the connection is closed, as a server closes
-/// after its DISCONNECT (§3.14.4) — and closing is all MQTT 3.1.1, which has
-/// no server DISCONNECT, offers for a packet the server will not process.
-/// Counted, and said at most once per 32.
+/// Encode the DISCONNECT that tells connection `ci` why it ends into
+/// `s.frame`; 0 when it can be sent none: MQTT 3.1.1 has no server
+/// DISCONNECT, and before the CONNACK there is nothing to disconnect.
+fn disconnect_frame(s: &mut Mqtt, ci: usize, reason: u8) -> usize {
+    if s.conns[ci].protocol_version < 5 || s.conns[ci].phase != PHASE_UP {
+        return 0;
+    }
+    encode_mqtt_frame(&mut s.frame, PKT_DISCONNECT, 0, &[v5_reason(reason)])
+}
+
+/// End connection `ci` for what its client sent: an MQTT 5 client is sent
+/// DISCONNECT with the `reason` first (MQTT 5 §4.13), then the connection is
+/// closed (§3.14.4).
 ///
 /// # Safety
 /// `sys` must point at a live kernel syscall table.
-unsafe fn refuse_too_large(s: &mut Mqtt, sys: &SyscallTable, ci: usize, conn_id: wire::ConnId) {
+unsafe fn end_conn(s: &mut Mqtt, sys: &SyscallTable, ci: usize, reason: u8) {
+    if reason == wire::MQTT_REASON_PACKET_TOO_LARGE {
+        note_too_large(s, sys);
+    } else {
+        s.parse_errors = s.parse_errors.wrapping_add(1);
+        if s.parse_errors & 0x1F == 1 {
+            dev_log(
+                sys,
+                2,
+                b"[mqtt] protocol error - connection ended".as_ptr(),
+                40,
+            );
+        }
+    }
+    let n = disconnect_frame(s, ci, reason);
+    if n > 0 && !write_conn_frame(sys, s.out_frames, s.conns[ci].conn_id, &s.frame[..n]) {
+        s.frames_refused = s.frames_refused.wrapping_add(1);
+    }
+    close_conn(s, sys, ci);
+}
+
+/// Count a packet too large to process, said at most once per 32.
+///
+/// # Safety
+/// `sys` must point at a live kernel syscall table.
+unsafe fn note_too_large(s: &mut Mqtt, sys: &SyscallTable) {
     s.packets_too_large = s.packets_too_large.wrapping_add(1);
     if s.packets_too_large & 0x1F == 1 {
         dev_log(
@@ -2091,26 +2127,56 @@ unsafe fn refuse_too_large(s: &mut Mqtt, sys: &SyscallTable, ci: usize, conn_id:
             42,
         );
     }
-    if s.conns[ci].protocol_version >= 5 {
-        let n = encode_mqtt_frame(
-            &mut s.frame,
-            PKT_DISCONNECT,
-            0,
-            &[wire::MQTT_REASON_PACKET_TOO_LARGE],
+}
+
+/// Refuse a CONNECT the codec cannot take: with a CONNACK where its version
+/// has a code for the reason (MQTT 3.1.1 §3.2.2.3 has two that apply), and
+/// close the connection.
+///
+/// # Safety
+/// `sys` must point at a live kernel syscall table.
+unsafe fn refuse_connect(s: &mut Mqtt, sys: &SyscallTable, ci: usize, e: NotConnected) {
+    s.parse_errors = s.parse_errors.wrapping_add(1);
+    let coded = e.version >= 5
+        || matches!(
+            e.reason,
+            wire::MQTT_REASON_UNSUPPORTED_VERSION | wire::MQTT_REASON_BAD_CLIENT_ID
         );
-        if n > 0 && !write_conn_frame(sys, s.out_frames, conn_id, &s.frame[..n]) {
+    if e.version != 0 && coded {
+        let mut body = [0u8; 3 + CONNACK_PROPS_LEN];
+        let n = shape_ack(&mut body, PKT_CONNACK, e.version, &[0, e.reason], 0);
+        let n = encode_mqtt_frame(&mut s.frame, PKT_CONNACK, 0, &body[..n]);
+        if n > 0 && !write_conn_frame(sys, s.out_frames, s.conns[ci].conn_id, &s.frame[..n]) {
             s.frames_refused = s.frames_refused.wrapping_add(1);
         }
     }
-    if !write_conn_frame_with_mtype(
+    close_conn(s, sys, ci);
+}
+
+/// The broker is done with connection `ci`: drop what it sent and have the
+/// transport close it, behind what is already written.
+///
+/// # Safety
+/// `sys` must point at a live kernel syscall table.
+unsafe fn close_conn(s: &mut Mqtt, sys: &SyscallTable, ci: usize) {
+    s.reass_reset(ci);
+    s.conns[ci].phase = PHASE_ENDED;
+    if !request_close(s, sys, s.conns[ci].conn_id) {
+        s.conns[ci].close_owed = 1;
+        s.wake_set(ci);
+    }
+}
+
+/// # Safety
+/// `sys` must point at a live kernel syscall table.
+unsafe fn request_close(s: &Mqtt, sys: &SyscallTable, conn_id: wire::ConnId) -> bool {
+    write_conn_frame_with_mtype(
         sys,
         s.out_frames,
         conn_id,
         wire::MSG_CONN_CLOSE_REQUEST,
         &[],
-    ) {
-        s.frames_refused = s.frames_refused.wrapping_add(1);
-    }
+    )
 }
 
 /// Hand the proposal envelope staged in `s.envelope[..len]` to the
@@ -2191,13 +2257,16 @@ pub fn hb_counters(s: &Mqtt) -> (u32, u32, u32, u32) {
     )
 }
 
-/// Fill the component's metric payload. Returns the byte count.
-pub fn metrics(s: &Mqtt, m: &mut [u8; 24]) -> usize {
-    m[0..4].copy_from_slice(&s.packets_decoded.to_le_bytes());
-    m[4..8].copy_from_slice(&s.packets_encoded.to_le_bytes());
-    m[8..12].copy_from_slice(&s.parse_errors.to_le_bytes());
-    m[12..16].copy_from_slice(&s.qos2_packets.to_le_bytes());
-    m[16..20].copy_from_slice(&s.mqtt5_publishes.to_le_bytes());
-    m[20..24].copy_from_slice(&s.topic_alias_hits.to_le_bytes());
-    24
+/// What this component reports on the telemetry ring. The manifest lists
+/// these names, in this order.
+pub fn samples(s: &Mqtt) -> [super::ring_metrics::Sample; 6] {
+    use super::ring_metrics;
+    [
+        ring_metrics::counter("mqtt_packets_decoded", i64::from(s.packets_decoded)),
+        ring_metrics::counter("mqtt_packets_encoded", i64::from(s.packets_encoded)),
+        ring_metrics::counter("mqtt_parse_errors", i64::from(s.parse_errors)),
+        ring_metrics::counter("mqtt_qos2_packets", i64::from(s.qos2_packets)),
+        ring_metrics::counter("mqtt5_publishes", i64::from(s.mqtt5_publishes)),
+        ring_metrics::counter("mqtt_topic_alias_hits", i64::from(s.topic_alias_hits)),
+    ]
 }

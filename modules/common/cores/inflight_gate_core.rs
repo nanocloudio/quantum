@@ -20,7 +20,7 @@ pub struct GateFlow {
     pub qos: u8,
     /// QoS 2 phase.
     pub phase: u8,
-    /// The PUBREC was sent.
+    /// The PUBLISH committed, so its PUBREC is sent or on its way.
     pub rec_sent: bool,
 }
 
@@ -40,9 +40,21 @@ pub fn answers_owed(flows: &[GateFlow]) -> usize {
 /// Whether the client's next QoS 1/2 PUBLISH waits for a slot: the table
 /// of `cap` is full and a flow being committed will free or move one.
 /// A full table with none such — only flows that wait on the client — is
-/// one the publish cannot wait for.
+/// one the publish cannot wait for: it takes the slot of a flow that
+/// `yields_slot`, and deliveries never holding more than half the table
+/// (`delivery_may_take`) there always is one. A PUBREL whose flow has no
+/// slot waits, and takes one, by the same rule.
 pub fn publish_waits(flows: &[GateFlow], cap: usize) -> bool {
     flows.len() >= cap && flows.iter().any(on_commit)
+}
+
+/// Whether `f`'s slot may be given up to another flow: a QoS 2 PUBLISH
+/// that committed and now waits for the client's PUBREL. Its dedupe record
+/// holds the flow from its commit on — a retransmitted PUBLISH is answered
+/// from it, never fanned out again — and its PUBREL opens a slot of its
+/// own. Every other flow is answered FROM its slot.
+pub fn yields_slot(f: &GateFlow) -> bool {
+    f.publish && f.qos == 2 && f.rec_sent && f.phase != GATE_QOS2_PUBREL
 }
 
 /// Whether a seated session may spend a production ring slot on anything

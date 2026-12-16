@@ -1345,10 +1345,13 @@ pub unsafe fn on_response(s: &mut Amqp, sys: &SyscallTable, payload: &[u8]) {
     }
 }
 
-/// Fill the component's metric payload. Returns the byte count.
-pub fn metrics(s: &Amqp, m: &mut [u8; 24]) -> usize {
-    m[0..4].copy_from_slice(&s.frames_decoded.to_le_bytes());
-    m[4..8].copy_from_slice(&s.responses_encoded.to_le_bytes());
-    m[8..12].copy_from_slice(&s.parse_errors.to_le_bytes());
-    12
+/// What this component reports on the telemetry ring. The manifest lists
+/// these names, in this order.
+pub fn samples(s: &Amqp) -> [super::ring_metrics::Sample; 3] {
+    use super::ring_metrics;
+    [
+        ring_metrics::counter("amqp_frames_decoded", i64::from(s.frames_decoded)),
+        ring_metrics::counter("amqp_responses_encoded", i64::from(s.responses_encoded)),
+        ring_metrics::counter("amqp_parse_errors", i64::from(s.parse_errors)),
+    ]
 }

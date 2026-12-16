@@ -45,6 +45,8 @@ use fluxor_abi as abi;
 
 use fluxor_rt::*;
 
+#[path = "../../../target/fluxor/clustor-common/ring_metrics.rs"]
+pub mod ring_metrics;
 #[path = "../../common/wire.rs"]
 pub mod wire;
 
@@ -133,10 +135,6 @@ const RX_BUDGET: usize = 64;
 const RESP_BUDGET: usize = 64;
 /// Session-side protocol tag of an MQTT response.
 const SESSION_PROTO_MQTT: u8 = 0;
-/// Component ids in the dimensional metric envelope.
-const METRIC_ID_MQTT: u8 = 0x22;
-const METRIC_ID_ANCHOR: u8 = 0x25;
-const METRICS_INTERVAL_MS: u64 = 10_000;
 /// Read buffer: one `[conn_id][tcp chunk]` record or one response — up
 /// to a worker's largest response envelope (8 KiB) wrapped as a
 /// production.
@@ -146,8 +144,7 @@ const READ_BUF: usize = 8192 + anchor::PRODUCTION_INSERT;
 struct ModuleState {
     syscalls: *const SyscallTable,
     in_raw: i32,
-    out_metrics: i32,
-    last_metrics_ms: u64,
+    ring: ring_metrics::RingClock,
     anchor: anchor::Anchor,
     mqtt: mqtt::Mqtt,
     buf: [u8; READ_BUF],
@@ -219,7 +216,7 @@ pub unsafe extern "C" fn module_new(
         let sys = &*(syscalls as *const SyscallTable);
         s.syscalls = sys;
         s.in_raw = in_chan;
-        s.last_metrics_ms = 0;
+        s.ring = ring_metrics::RingClock::new();
         s.resp_held_len = 0;
         s.resp_held_w = 0;
         s.resp_held_mt = 0;
@@ -233,7 +230,6 @@ pub unsafe extern "C" fn module_new(
         // [3] ctrl_out [4] ctrl2_out [5] proposals2_out [6] dir_out
         // [7] state_out.
         let out_frames = dev_channel_port(sys, 1, 1);
-        s.out_metrics = dev_channel_port(sys, 1, 2);
         anchor::init(&mut s.anchor);
         s.anchor.prop_out[0] = out_chan;
         s.anchor.resp_in[0] = dev_channel_port(sys, 0, 1);
@@ -243,12 +239,12 @@ pub unsafe extern "C" fn module_new(
         s.anchor.resp_in[1] = dev_channel_port(sys, 0, 4);
         s.anchor.dir_in = dev_channel_port(sys, 0, 5);
         s.anchor.cmd_in = dev_channel_port(sys, 0, 6);
-        s.anchor.ctrl_out[0] = dev_channel_port(sys, 1, 3);
-        s.anchor.ctrl_out[1] = dev_channel_port(sys, 1, 4);
-        s.anchor.prop_out[1] = dev_channel_port(sys, 1, 5);
-        s.anchor.dir_out = dev_channel_port(sys, 1, 6);
+        s.anchor.ctrl_out[0] = dev_channel_port(sys, 1, 2);
+        s.anchor.ctrl_out[1] = dev_channel_port(sys, 1, 3);
+        s.anchor.prop_out[1] = dev_channel_port(sys, 1, 4);
+        s.anchor.dir_out = dev_channel_port(sys, 1, 5);
         s.anchor.state_in = dev_channel_port(sys, 0, 7);
-        s.anchor.state_out = dev_channel_port(sys, 1, 7);
+        s.anchor.state_out = dev_channel_port(sys, 1, 6);
 
         mqtt::init(&mut s.mqtt);
         s.mqtt.anchor = &mut s.anchor;
@@ -260,31 +256,6 @@ pub unsafe extern "C" fn module_new(
         }
         dev_log(sys, 3, b"[qanchor] init".as_ptr(), 14);
         0
-    }
-}
-
-/// Emit one component's metrics under the dimensional envelope.
-///
-/// # Safety
-/// `sys` must point at a live kernel syscall table.
-unsafe fn emit_metrics(sys: &SyscallTable, chan: i32, metric_id: u8, payload: &[u8]) {
-    if chan < 0 {
-        return;
-    }
-    let mut env = [0u8; 9 + 24];
-    env[0] = 1;
-    env[8] = metric_id;
-    let total = 9 + payload.len();
-    if total > env.len() {
-        return;
-    }
-    env[9..total].copy_from_slice(payload);
-    // SAFETY: caller guarantees `sys` is live.
-    unsafe {
-        let poll = (sys.channel_poll)(chan, 0x02);
-        if poll > 0 && (poll as u32 & 0x02) != 0 {
-            wire::channel_write_msg(sys, chan, wire::MSG_METRICS, &env[..total]);
-        }
     }
 }
 
@@ -543,13 +514,10 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             s.hb_resp = 0;
         }
 
-        if now.wrapping_sub(s.last_metrics_ms) >= METRICS_INTERVAL_MS {
-            s.last_metrics_ms = now;
-            let mut m = [0u8; 24];
-            let n = anchor::metrics(&s.anchor, &mut m);
-            emit_metrics(sys, s.out_metrics, METRIC_ID_ANCHOR, &m[..n]);
-            let n = mqtt::metrics(&s.mqtt, &mut m);
-            emit_metrics(sys, s.out_metrics, METRIC_ID_MQTT, &m[..n]);
+        if let Some(report) = s.ring.due(sys, now, 1) {
+            let codec = anchor::samples(&s.anchor).len();
+            report.run(sys, 0, ring_metrics::NODE, &anchor::samples(&s.anchor));
+            report.run(sys, codec, ring_metrics::NODE, &mqtt::samples(&s.mqtt));
         }
 
         if worked > 0 {

@@ -757,7 +757,9 @@ unsafe fn checkpoint_pass(s: &mut ModuleState, sys: &SyscallTable, now: u64) {
         if !v.active || v.transient {
             continue;
         }
-        let conn = v.conn_id;
+        let Some(conn) = sessions::conn_id(&s.sessions, si) else {
+            continue;
+        };
         let b = s.worker.bindings[usize::from(conn)];
         if b.phase != Phase::Attached || b.delivery_hw <= b.ckpt_hw || !coherent(s, si) {
             continue;
@@ -1251,7 +1253,7 @@ unsafe fn detach(s: &mut ModuleState, sys: &SyscallTable, conn: u16, reason: u8)
         }
         Phase::Attached | Phase::Draining => {
             if reason == sc::DETACH_CLIENT_GONE {
-                super::handle_conn_disconnect(s, conn);
+                super::handle_conn_disconnect(s, sys, conn);
             }
         }
         Phase::Idle => {}
@@ -1308,6 +1310,9 @@ pub(crate) unsafe fn handle_ctrl(s: &mut ModuleState, sys: &SyscallTable, now: u
     worked
 }
 
+/// A whole `MSG_TOPIC_MOVE` frame.
+const TOPIC_MOVE_FRAME: usize = wire::ENVELOPE_HDR + 5;
+
 /// Drain one anchor seam's control input `chan`.
 ///
 /// # Safety
@@ -1321,6 +1326,11 @@ unsafe fn handle_ctrl_from(
 ) -> u32 {
     let mut worked = 0u32;
     for _ in 0..32 {
+        // A command that resumes a session re-points its subscriptions here,
+        // and one whose move the bus refused would deliver to nobody.
+        if !super::has_room(sys, s.out_topic, TOPIC_MOVE_FRAME) {
+            break;
+        }
         let poll = (sys.channel_poll)(chan, 0x01);
         if poll <= 0 || (poll as u32 & 0x01) == 0 {
             break;

@@ -45,8 +45,9 @@ Every proposal that mutates Quantum state is encoded as:
 The leading `version` byte is fixed from day one: once entries are
 logged in a given format, replay must understand them for the life of
 the WAL, and the version byte is what makes format evolution safe.
-Two versions exist: V1, and V2, which changes only the `QOP_PUBLISH`
-body (an MQTT 5 user-property block between `topic` and `payload`).
+Two versions exist: V1, and V2, which changes the `QOP_PUBLISH` body (an
+MQTT 5 user-property block between `topic` and `payload`) and those of
+`QOP_SUBSCRIBE` and `QOP_UNSUBSCRIBE` (every filter of the packet).
 The version is per-proposal, so callers keep emitting V1 for ops
 whose shape has not changed, and apply-side parsers honour every
 shipped version forever. Only additive body changes are permitted
@@ -58,11 +59,11 @@ there are authoritative for body shape.
 
 | Opcode | Name | Body |
 |---|---|---|
-| 0x01 | `QOP_CONNECT` | `[clean_start:u8][keep_alive_s:u16 BE][stream_hash:u64 LE][cid_len:u16 BE][cid][protocol:u8][will_flag:u8]` then, when `will_flag == 1`, the Will section `[will_qos:u8][will_retain:u8][will_delay_s:u32 LE][will_topic_len:u16 BE][will_topic][will_payload_len:u16 BE][will_payload]`; the trailer is `[session_expiry_s:u32 LE][receive_maximum:u16 LE]` |
-| 0x02 | `QOP_DISCONNECT` | `[reason:u8][stream_hash:u64 LE]` |
+| 0x01 | `QOP_CONNECT` | `[clean_start:u8][keep_alive_s:u16 BE][stream_hash:u64 LE][cid_len:u16 BE][cid][protocol:u8][will_flag:u8]` then, when `will_flag == 1`, the Will section `[will_qos:u8][will_retain:u8][will_delay_s:u32 LE][will_topic_len:u16 BE][will_topic][will_payload_len:u16 BE][will_payload]`; the trailer is `[session_expiry_s:u32 LE][receive_maximum:u16 LE][correlation:u64 LE][origin:u8]`, `origin` being the replica the client is connected to |
+| 0x02 | `QOP_DISCONNECT` | `[reason:u8][stream_hash:u64 LE][connect_index:u64 LE][has_expiry:u8][session_expiry_s:u32 LE]` |
 | 0x03 | `QOP_PUBLISH` | V1: `[pub_qos:u8][packet_id:u16 BE][stream_hash:u64 LE][session_generation:u32 LE][retain:u8][topic_len:u16 BE][topic][payload]`. V2 inserts `[user_props_count:u8][{key_len:u16 BE, key, val_len:u16 BE, val}…]` between `topic` and `payload` |
-| 0x04 | `QOP_SUBSCRIBE` | `[req_qos:u8][stream_hash:u64 LE][topic_len:u16 BE][topic]` |
-| 0x05 | `QOP_UNSUBSCRIBE` | `[stream_hash:u64 LE][topic_len:u16 BE][topic]` |
+| 0x04 | `QOP_SUBSCRIBE` | V2: `[stream_hash:u64 LE][correlation:u64 LE]` then per filter `[qos:u8][len:u16 BE][filter]`, a `qos` of 0x80 or more being the reason that filter was refused for. V1, one filter: `[req_qos:u8][stream_hash:u64 LE][topic_len:u16 BE][topic]` |
+| 0x05 | `QOP_UNSUBSCRIBE` | V2: as `QOP_SUBSCRIBE`. V1, one filter: `[stream_hash:u64 LE][topic_len:u16 BE][topic]` |
 | 0x06 | `QOP_PUBREL` | `[packet_id:u16 BE][stream_hash:u64 LE][session_generation:u32 LE]`. The generation is a trailing field, so an entry logged without one replays against the session's current generation |
 | 0x07 | `QOP_RETAINED_CLEAR` | `[topic_len:u16 BE][topic]` |
 | 0x08 | `QOP_KAFKA_PRODUCE` | `[origin:u8][origin_worker:u8][partition:u16 LE][topic_len:u16 LE][topic][records — the verbatim Kafka record batch]`; tagged when `acks != 0`, untagged for `acks == 0`. `origin` is the replica id and `origin_worker` the session worker that accepted the produce, so only that worker of that node stamps the offset back onto a waiting client — every worker applies the entry |
@@ -96,10 +97,10 @@ ops) the `correlation_id`, then dispatches on the canonical op:
 
 | Op | Apply action |
 |---|---|
-| `QOP_CONNECT` | Allocate/resurrect/refresh the session slot; reconcile any propose-side transient record for this `(tenant, stream_hash)`; set `session_generation`, `keep_alive_ms`, `protocol`. |
-| `QOP_DISCONNECT` | Deactivate the slot. On `QDISC_REASON_CLEAN`, emit `MSG_SESSION_DROP` so `topic_engine` purges subscriptions; otherwise park the slot `persisted = 1` per MQTT 3.1.1 §3.1.2.4. |
+| `QOP_CONNECT` | Allocate, resume or replace the session of this `(tenant, stream_hash)`; set `session_generation`, `keep_alive_ms`, `protocol`; end the connection it had, if any. The worker that proposed it sends the CONNACK. |
+| `QOP_DISCONNECT` | If the session's connection is still the one the entry names, deactivate the slot and publish or drop the Will. A session that ends with its connection goes, and `MSG_SESSION_DROP` has `topic_engine` purge its subscriptions; any other is kept for its expiry. |
 | `QOP_PUBLISH` | Emit `MSG_DEDUP_CHECK`, `MSG_RETAINED_WRITE` (if `retain`) on `out_messaging` and `MSG_TOPIC_PUBLISH` on `out_topic`. On the leader the publisher's PUBACK follows from `flow`'s ack component; on a follower the stash slot is allocated and released without a client-facing emit. For QoS 2, every node also opens the publisher's in-flight slot in the PUBLISH phase and records that phase on the dedupe entry, so the transaction is known to be live wherever it is replayed. |
-| `QOP_SUBSCRIBE` / `QOP_UNSUBSCRIBE` | Emit `MSG_TOPIC_SUBSCRIBE` / `MSG_TOPIC_UNSUBSCRIBE` keyed to the apply-side slot. |
+| `QOP_SUBSCRIBE` / `QOP_UNSUBSCRIBE` | Emit `MSG_TOPIC_SUBSCRIBE` / `MSG_TOPIC_UNSUBSCRIBE` for each filter, keyed to the apply-side slot. The worker that proposed it sends the SUBACK or UNSUBACK, with one reason per filter. |
 | `QOP_PUBREL` | Drive the QoS 2 phase transition on both the in-flight slot and the dedupe entry, opening the slot if the flow has none; on the leader the durability proof then fires PUBCOMP and releases it, on a follower the transition applies with no client-facing emit. Advancing is monotone, so a replayed or repeated PUBREL is a no-op on state and still answerable. |
 | `QOP_RETAINED_CLEAR` | Emit an explicit clear op on `out_messaging` keyed to `topic_hash`. |
 | `QOP_KAFKA_PRODUCE` | Enforce the producer's `(producer_id, epoch, sequence)`, then append the record batch to the topic-partition's log and stamp the logical offset the append lands at as the batch's base offset. |
@@ -110,70 +111,111 @@ Apply-side handlers stay bounded per tick (a fixed inner-loop cap); the
 substrate paces committed-entry emission, so replaying a large WAL is the
 substrate's concern, not the handler's.
 
-### Optimistic CONNACK
+### Answers to CONNECT, SUBSCRIBE and UNSUBSCRIBE
 
-CONNACK is sent on the propose side, before `QOP_CONNECT` commits — a
-Raft round-trip per connect would overwhelm an IoT workload where clients
-reconnect aggressively. The authoritative session record is created on
-apply. Between CONNECT receipt and apply, the propose side holds a
-transient session record (local-only, non-durable, keyed to `conn_id`)
-for admission control so a follow-up PUBLISH can find its slot; the
-`QOP_CONNECT` apply reconciles or the keep-alive sweep purges it.
-`session_present` in the CONNACK is best-effort optimistic, set from the
-propose-side view of `(tenant, stream_hash)`.
+CONNACK, SUBACK and UNSUBACK are sent when the entry applies, not when it
+is proposed. A client told that its session or subscription exists
+therefore never loses it to a change of leader, and `session_present` is
+what the committed state says. The cost is one commit for each.
 
-Keep-alive and clean-DISCONNECT both propose a `QOP_DISCONNECT` and let
-the apply side perform the state mutation; the socket may drop
-immediately (a non-durable, peer-router-level concern), but the source
-of truth is the WAL entry.
+The entry carries the correlation it was proposed under. Only the worker
+that proposed it holds that correlation, so every replica applies the same
+entry and one of them answers. A proposal that is refused, or has not
+committed after 10 s, fails its client: a CONNECT is refused, and a
+SUBSCRIBE or UNSUBSCRIBE ends the connection so that the client asks again.
 
-## Apply-pipeline reset
+What a client sends behind its CONNECT waits in the MQTT codec until the
+CONNACK is written ([mqtt_adapter.md](mqtt_adapter.md)).
 
-When the substrate signals `MSG_APPLY_PIPELINE_RESET` (leader-driven
-truncation or reset), every apply-derived arena zeroes and rebuilds.
-`session_processor` is the sole subscriber: it wipes its own arenas
-(sessions, message store, correlation tables), fast-forwards
-`apply_index` to the reset index, and fans `MSG_APPLY_RESET_FANOUT`
-out on the topic and messaging buses so `topic_engine` and
-`messaging`'s dedup, retained and offline components clear their own
-state. Propose-side transient slots are wiped too: a CONNECT pending
-at reset time is lost and the client reconnects — that is the
-failover semantic. State then rebuilds from committed entries at or
-above the reset index.
+### The end of a connection
+
+A client's DISCONNECT, its socket closing and its keep-alive running out
+each propose a `QOP_DISCONNECT`, which names the CONNECT it ends by log
+index. One that commits after the client has connected again ends nothing.
+It is owed until it commits and proposed again every 10 s if it does not.
+Except after a normal DISCONNECT (reason 0x00), applying it publishes the
+Will, at once or after its delay.
+
+A node that restarts has lost its connections, and the log still says they
+are open. `session_processor.self_id` is how it knows which were its own:
+5 s after it applies a CONNECT from this node whose connection it does not
+hold, it ends it. Set `self_id` in every graph, to the node's replica id as
+in `consensus`. A graph that leaves it out keeps those sessions connected
+until their clients return.
+
+## The committed stream
+
+Each raft partition's entries are applied in order, with none left out.
+`session_processor` keeps a cursor per partition and judges every entry
+against it before it applies it: the next index is applied, one at or below
+the cursor is a duplicate and dropped, and one past the next is a gap. A
+partition's first entry is index 1, or the one after an installed snapshot.
+
+Nothing is applied past a gap. Only a snapshot can fill one, so that
+partition's stream waits for it, and the log says where it stopped:
+`[sess] apply gap p= next= got=`. State already applied stays, and clients
+of other partitions are served as before.
 
 ## Snapshots
 
-**Status: design target, not wired.** Apply-state snapshot export and
-install are not implemented; today a reset rebuilds from WAL replay
-alone. The target design: Quantum owns its snapshot payload, and the
-substrate calls an export hook at snapshot time and an install hook
-on cold-start / learner-catchup without interpreting the bytes. Each
-sub-section is self-delimiting and forward-compatible — an unknown
-trailing sub-section is ignored, so additive changes need no version
-bump.
+A snapshot is the state a partition's entries left behind, so the log
+before it can be deleted, and a replica that missed the deleted part can be
+brought level. Quantum writes and reads its contents; `durability` stores
+and transfers the bytes without reading them.
 
-```
-[magic:u32 = "QSNP"][version:u32 = 1]
-[session_count:u32][session entries...]
-[dedup_shard_count:u32][shard entries...]
-[retained_count:u32][retained entries...]
-[offline_queue_count:u32][queue entries...]
-[forward_counter_count:u32][counter entries...]
-[checksum:u64]
-```
+| Edge | Carries |
+|---|---|
+| `durability.app_snapshot_ctl` → `session_processor.snapshot_ctl` | Requests to capture a partition's state, and the images that replace it |
+| `session_processor.snapshot_export` → `durability.app_snapshot_body` | The captured image, in chunks |
+| `session_processor.retention_floor` → `durability.app_install_ack` | That an image is in |
+| `durability.installed_local` → `consensus.snapshot_installed` | That a snapshot is stored. This edge is what starts log trimming |
 
-| Component | Content |
-|-----------|---------|
-| Session records | `{tenant_id, stream_id, session_generation, connected_at, keep_alive, protocol_state}` |
-| Subscription index | Active subscriptions, QoS levels, shared-group assignments |
-| Dedupe shards | 16-shard `DedupeKey → DedupeState` with expiry |
-| Offline queues | Per-session FIFO entries |
-| Retained messages | Topic-indexed payloads |
-| Consumer groups | Group metadata, member assignments, committed offsets |
-| Routing epoch | Current epoch for placement validation |
+A graph wires all four or none. With the last and not the others, the log
+would be the only copy of the state; consensus then refuses to trim it and
+logs `[raft] log kept: snapshot has no app state`. The two-worker graphs
+(`co_located_workers`) wire none: neither worker holds the whole state, so
+their log is kept whole and grows.
 
-Encoding is bare-metal-safe: fixed-size `#[repr(C)]` state, stack
-buffers, and bounds-checked copies — no heap, no panic paths.
+**What is in an image.** Every piece of state names the partition whose
+entry produced it, and an image holds one partition's:
+
+| State | Held by |
+|---|---|
+| Sessions, including the will and the time left to expiry | `session_processor` |
+| Deliveries logged and not yet acknowledged | `session_processor` |
+| Kafka and AMQP logs: positions, offset anchors and the entries in memory | `session_processor` |
+| Consumer offsets, groups and their members, idempotent producers | `session_processor` |
+| The latest of each control-plane record | `session_processor`, for `control_plane` |
+| Subscriptions | `topic_engine` |
+| Retained messages, dedupe entries, queued deliveries | `messaging` |
+
+Not in it: connections, anything proposed and not yet committed, and an
+AMQP queue's read position, which a restart has always reset.
+
+**Capture.** `durability` asks when it closes a log segment. Apply stops
+while the records are written into a 1 MiB buffer, so the image is the
+state at one index, and goes on while the buffer drains. `topic_engine` and
+`messaging` send their parts when a mark reaches them behind everything
+already sent on the same channel (`MSG_SNAP_MARK`, `MSG_SNAP_RECORD`,
+`MSG_SNAP_END`). A capture that moves nothing for 5 s is given up and the
+log kept.
+
+**Install.** At boot, and on a follower too far behind for the log. What
+came from the partition is marked stale, each record replaces or renews
+what it names, and what is still stale at the end is dropped. A client
+connected through it stays connected.
+
+**Kafka records outlive snapshots.** The raft log is also the Kafka log, and
+memory holds only its newest 16 KiB per partition. `retention_floor`
+therefore tells `durability` the oldest entry a consumer can still read, and
+no segment from there on is deleted. With `kafka_retention_ms` at 0, its
+default, every Kafka record is kept: set it, or size the disk for the log.
+A replica brought level by a snapshot holds only what was in memory; a
+consumer reading further back is told the offset is out of range there.
+
+`[sess] snapshot out` and `[sess] snapshot in` mark each one. `[sess]
+snapshot: no room for a record` means the image held more than this node's
+tables do.
 
 ## Substrate primitives
 
@@ -190,30 +232,20 @@ this surface.
 | `committed_entries` | Sole apply-side translation of session / dedup / retained / offline / topic state | `session_processor.committed_in` — the stream's ONLY consumer |
 | `session_processor.cp_out` | Every committed entry that is not a Quantum op (epoch, migration, admin, config records), re-emitted verbatim as `MSG_COMMITTED_ENTRY` | `control_plane.committed_entries` |
 | `durable_horizon` (commit horizon) | With the applied term runs `session_processor` reports (`MSG_ACK_APPLIED`), resolves each registration's `(wal_index, term)`: drives `MSG_ACK_EMIT` → PUBACK / PUBREC / PUBCOMP, or a failure status when another term's entry committed at the index | `flow`'s ack component |
-| `MSG_APPLY_PIPELINE_RESET` | Clears apply-derived arenas and fans out the reset | `session_processor` |
-| Snapshot install / export | Quantum-owned payload (design target, above) | `session_processor` + apply-state modules |
+| Snapshot capture / install | The state of one partition ([Snapshots](#snapshots)) | `session_processor`, with `topic_engine` and `messaging` |
 
 **One consumer per committed stream.** `control_plane` does not read
 `consensus.committed_entries` alongside `session_processor`. A kernel
-fan-out on that edge can drop an entry under load, and downstream a
-missing entry is indistinguishable from a snapshot install — both
-appear as a jump in one partition's index, which clears every
-apply-derived arena on the node, sessions included. So the module that
-owns the apply cursor forwards the records the control plane needs on
-`cp_out`, and the entries that reach it are exactly the ones that
-reached apply.
-
-A jump that does occur is logged at warning level
-(`[sess] apply gap p= from= to=`) before the reset runs, naming the
-partition and both indices: a jump the substrate did not intend is
-otherwise indistinguishable from a quiet restart.
+fan-out on that edge can drop an entry under load, and a missing entry
+stops the partition's apply. So the module that owns the apply cursor
+forwards the records the control plane needs on `cp_out`, and the entries
+that reach it are exactly the ones that reached apply.
 
 The apply cursor is keyed on `(partition_id, index)`, never on the
 index alone. One engine hosts K raft groups whose logs each number from
 1 and all feed this one stream, so a single cursor sees partition 1's
 index 1 arrive after partition 0's and discards it as a duplicate — or
-reads a partition running ahead as a gap and wipes state that was
-never stale.
+reads a partition running ahead as a gap and stops.
 
 ### Multi-PRG proof keying
 

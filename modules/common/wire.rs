@@ -3,41 +3,44 @@
 //! Reuses Clustor's 3-byte envelope format:
 //!   [msg_type: u8] [len: u16 LE] [payload: len bytes]
 //!
-//! Quantum-specific message types occupy the 0x90-0xF0 range, leaving
-//! 0x00-0x8F for Clustor substrate types (shared with clustor/modules/common/wire.rs).
-//! The `MSG_CLIENT_*` connection types in that range are Clustor
-//! `peer_router`'s, mirrored here.
+//! Everything Clustor defines is taken from Clustor's own source, mounted
+//! below from the copy the pin stages, so a value that moves there moves
+//! here. The rest is Quantum's. An id on Quantum's own edges may take any
+//! value; one that shares a Clustor port takes it from the band Clustor's
+//! `registry.rs` keeps for Quantum (0xA9-0xB0).
 
-// ── Clustor substrate types (duplicated for consistency) ────────────────────
+#[path = "../../target/fluxor/clustor-common/wire.rs"]
+pub mod clustor_wire;
 
-pub const MSG_CLIENT_PROPOSAL: u8 = 0x10;
-pub const MSG_CLIENT_RESPONSE: u8 = 0x11;
-pub const MSG_ADMIN_COMMAND: u8 = 0x12;
-pub const MSG_ADMIN_RESPONSE: u8 = 0x13;
-pub const MSG_PROPOSAL_ASSIGNED: u8 = 0x14;
+// ── Clustor's message types ─────────────────────────────────────────────────
+
+pub const MSG_CLIENT_PROPOSAL: u8 = clustor_wire::MSG_CLIENT_PROPOSAL;
+pub const MSG_CLIENT_RESPONSE: u8 = clustor_wire::MSG_CLIENT_RESPONSE;
+pub const MSG_ADMIN_COMMAND: u8 = clustor_wire::MSG_ADMIN_COMMAND;
+pub const MSG_ADMIN_RESPONSE: u8 = clustor_wire::MSG_ADMIN_RESPONSE;
+pub const MSG_PROPOSAL_ASSIGNED: u8 = clustor_wire::MSG_PROPOSAL_ASSIGNED;
 /// Client proposal carrying a proposer-chosen virtual-shard id, for
 /// `partition_router`'s keyed placement path. Payload is
 /// `[shard_id:u32 LE]` followed by exactly what an untagged or tagged
 /// `MSG_CLIENT_PROPOSAL` would carry; the router strips the prefix and
 /// forwards the remainder under [`MSG_CLIENT_PROPOSAL`], so `consensus`
-/// never sees this type. Mirrors clustor's value.
-pub const MSG_CLIENT_PROPOSAL_KEYED: u8 = 0x1C;
+/// never sees this type.
+pub const MSG_CLIENT_PROPOSAL_KEYED: u8 = clustor_wire::MSG_CLIENT_PROPOSAL_KEYED;
 
-pub const MSG_WAL_ENTRY: u8 = 0x20;
-pub const MSG_DURABILITY_PROOF: u8 = 0x22;
-pub const MSG_COMMITTED_BATCH: u8 = 0x23;
+pub const MSG_WAL_ENTRY: u8 = clustor_wire::MSG_WAL_ENTRY;
+pub const MSG_DURABILITY_PROOF: u8 = clustor_wire::MSG_DURABILITY_PROOF;
 /// Per-entry body stream from `consensus.committed_entries`.
 /// Body: `[term:u64 LE][index:u64 LE][entry_body...]`. Quantum's
 /// session_processor consumes this on `entries_in` to drive the
 /// apply-side state machine (P0 of `docs/partitioning.md`).
-pub const MSG_COMMITTED_ENTRY: u8 = 0x24;
+pub const MSG_COMMITTED_ENTRY: u8 = clustor_wire::MSG_COMMITTED_ENTRY;
 
 /// Control-plane shard map: `[epoch:u64][count:u16]` then `count`
 /// entries of `[shard:u32][prg:u16]`. Mirrors clustor's value; it names
 /// the PRG that SERVES a shard, NOT a raft partition — PRG count comes
 /// from the node count, partition count is a graph parameter, and the
 /// two are separate namespaces.
-pub const MSG_SHARD_MAP_UPDATE: u8 = 0x81;
+pub const MSG_SHARD_MAP_UPDATE: u8 = clustor_wire::MSG_SHARD_MAP_UPDATE;
 
 /// Prefix on a `MSG_COMMITTED_ENTRY` body, as clustor's `consensus`
 /// writes it: `[partition_id:u16 LE][term:u64 LE][index:u64 LE]`, then
@@ -50,28 +53,80 @@ pub const MSG_SHARD_MAP_UPDATE: u8 = 0x81;
 /// partition running ahead as a GAP and wipes its apply-derived state.
 /// Measured at K=4 as only ~1/4 of topics delivering, the same ones
 /// every run. Key any apply cursor on `(partition_id, index)`.
-pub const COMMITTED_ENTRY_HDR: usize = 18;
+pub const COMMITTED_ENTRY_HDR: usize = clustor_wire::COMMITTED_ENTRY_HDR;
 
-/// Apply-pipeline reset notice (mirrors Clustor's value). Emitted by
-/// the substrate when the apply index has rewound — snapshot install,
-/// leader-driven log truncation, or any other event that invalidates
-/// already-applied state. Body: `[term:u64 LE][index:u64 LE]`.
-///
-/// Every Quantum module that derives state from `MSG_COMMITTED_ENTRY`
-/// must honour this signal by discarding state above the reset index;
-/// see clustor's `docs/architecture/substrate_capability_surface.md`
-/// for the contract and `docs/architecture/apply_path.md`
-/// §Apply-pipeline reset for per-module policy.
-pub const MSG_APPLY_PIPELINE_RESET: u8 = 0x2B;
+/// A migration record's phase once its shards have moved.
+pub const MIG_ACTIVE: u8 = clustor_wire::MIG_ACTIVE;
+/// The application snapshot frames on `durability`'s app ports, for
+/// `committed_core`.
+/// Clustor's decoder of the same name.
+#[inline]
+pub fn decode_app_snapshot_chunk(buf: &[u8]) -> Option<(u64, u64, u64, bool, usize)> {
+    clustor_wire::decode_app_snapshot_chunk(buf)
+}
+/// Clustor's decoder of the same name.
+#[inline]
+pub fn decode_term_index(buf: &[u8]) -> Option<(u64, u64)> {
+    clustor_wire::decode_term_index(buf)
+}
+/// Clustor's encoder of the same name.
+#[inline]
+pub fn encode_app_snapshot_chunk(
+    buf: &mut [u8],
+    term: u64,
+    last_included_index: u64,
+    offset: u64,
+    done: bool,
+    stream_id: u32,
+    body: &[u8],
+) -> usize {
+    clustor_wire::encode_app_snapshot_chunk(
+        buf,
+        term,
+        last_included_index,
+        offset,
+        done,
+        stream_id,
+        body,
+    )
+}
+pub const APP_CAPTURE_REQUEST_LEN: usize = clustor_wire::APP_CAPTURE_REQUEST_LEN;
+pub const APP_SNAPSHOT_CHUNK_BODY: usize = clustor_wire::APP_SNAPSHOT_CHUNK_BODY;
+pub const APP_SNAPSHOT_FRAME_MAX: usize = clustor_wire::APP_SNAPSHOT_FRAME_MAX;
+pub const MSG_APP_SNAPSHOT_CHUNK: u8 = clustor_wire::MSG_APP_SNAPSHOT_CHUNK;
+pub const MSG_APP_SNAPSHOT_EXPORT_CHUNK: u8 = clustor_wire::MSG_APP_SNAPSHOT_EXPORT_CHUNK;
+pub const MSG_APP_SNAPSHOT_EXPORT_REQUEST: u8 = clustor_wire::MSG_APP_SNAPSHOT_EXPORT_REQUEST;
+pub const MSG_APP_SNAPSHOT_INSTALLED: u8 = clustor_wire::MSG_APP_SNAPSHOT_INSTALLED;
+pub const MSG_APP_SNAPSHOT_REQUEST: u8 = clustor_wire::MSG_APP_SNAPSHOT_REQUEST;
+pub const MSG_APP_SNAPSHOT_RESET: u8 = clustor_wire::MSG_APP_SNAPSHOT_RESET;
+pub const XFER_CHUNK_BODY: usize = clustor_wire::XFER_CHUNK_BODY;
+/// What `wire_channels` frames with.
+/// Clustor's encoder of the same name.
+#[inline]
+pub fn encode_partitioned_header(
+    buf: &mut [u8],
+    partition_id: u16,
+    msg_type: u8,
+    payload_len: u16,
+) -> i32 {
+    clustor_wire::encode_partitioned_header(buf, partition_id, msg_type, payload_len)
+}
+pub const ROUTED_HDR: usize = clustor_wire::ROUTED_HDR;
+pub const ROUTED_PARTITIONED_HDR: usize = clustor_wire::ROUTED_PARTITIONED_HDR;
+pub const RPC_EPOCH_LEN: usize = clustor_wire::RPC_EPOCH_LEN;
+/// The first bytes of the records the control plane reads from the log.
+pub const EPOCH_CMD_MAGIC: [u8; 2] = clustor_wire::EPOCH_CMD_MAGIC;
+pub const MIG_CMD_MAGIC: [u8; 2] = clustor_wire::MIG_CMD_MAGIC;
+pub const SHARD_MAP_CMD_MAGIC: [u8; 2] = clustor_wire::SHARD_MAP_CMD_MAGIC;
+pub const TENANT_CMD_MAGIC: [u8; 2] = clustor_wire::TENANT_CMD_MAGIC;
 
-pub const MSG_CP_PROOF: u8 = 0x30;
-pub const MSG_CACHE_STATE: u8 = 0x31;
+pub const MSG_CP_PROOF: u8 = clustor_wire::MSG_CP_PROOF;
+pub const MSG_CACHE_STATE: u8 = clustor_wire::MSG_CACHE_STATE;
 
-pub const MSG_THROTTLE_CREDITS: u8 = 0x40;
-pub const MSG_THROTTLE_ENVELOPE: u8 = 0x41;
-pub const MSG_LAG_SIGNAL: u8 = 0x42;
+pub const MSG_THROTTLE_CREDITS: u8 = clustor_wire::MSG_THROTTLE_CREDITS;
+pub const MSG_THROTTLE_ENVELOPE: u8 = clustor_wire::MSG_THROTTLE_ENVELOPE;
+pub const MSG_LAG_SIGNAL: u8 = clustor_wire::MSG_LAG_SIGNAL;
 
-pub const MSG_METRICS: u8 = 0x70;
 /// Raft leader hint from `consensus.leader_state`. Body:
 /// `[leader_id:u8][term:u64 LE]`; `0xFF` means unknown. Mirrors
 /// clustor's `MSG_LEADER_HINT` — the same id, because it is the same
@@ -88,7 +143,7 @@ pub const MSG_METRICS: u8 = 0x70;
 /// takes the low byte of `partition_id` as the message type — the frame
 /// is not corrupt, it is simply never recognised, which presents as a
 /// reply that never arrives.
-pub const PARTITIONED_HDR: usize = 5;
+pub const PARTITIONED_HDR: usize = clustor_wire::PARTITIONED_HDR;
 
 /// `MSG_COMPACTION_FLOOR`: `[kpg_id:u16][floor_revision:u64]` on a
 /// PARTITIONED channel. Tells `durability` the highest raft index it is
@@ -100,7 +155,7 @@ pub const PARTITIONED_HDR: usize = 5;
 /// so the frame arrives, is discarded, and compaction proceeds as if no
 /// consumer had asked for retention. Verified against clustor's value
 /// rather than chosen — an invented 0x2E cost a debugging round here.
-pub const MSG_COMPACTION_FLOOR: u8 = 0xE1;
+pub const MSG_COMPACTION_FLOOR: u8 = clustor_wire::MSG_COMPACTION_FLOOR;
 
 /// Write one partitioned envelope: `[partition_id:u16][msg_type:u8]
 /// [len:u16]` then the payload, in ONE write so the frame cannot tear.
@@ -173,10 +228,10 @@ pub unsafe fn channel_read_partitioned(
     (partition_id, msg_type, payload_len)
 }
 
-pub const MSG_WAL_ENTRY_REQUEST: u8 = 0x29;
-pub const MSG_WAL_ENTRY_REPLY: u8 = 0x2A;
-pub const WAL_ENTRY_REQUEST_LEN: usize = 12;
-pub const WAL_ENTRY_REPLY_HDR: usize = 28;
+pub const MSG_WAL_ENTRY_REQUEST: u8 = clustor_wire::MSG_WAL_ENTRY_REQUEST;
+pub const MSG_WAL_ENTRY_REPLY: u8 = clustor_wire::MSG_WAL_ENTRY_REPLY;
+pub const WAL_ENTRY_REQUEST_LEN: usize = clustor_wire::WAL_ENTRY_REQUEST_LEN;
+pub const WAL_ENTRY_REPLY_HDR: usize = clustor_wire::WAL_ENTRY_REPLY_HDR;
 
 #[inline]
 pub fn encode_wal_entry_request(
@@ -206,9 +261,9 @@ pub fn decode_wal_entry_reply(buf: &[u8]) -> Option<(u32, u64, u64, u64)> {
     Some((request_id, term, index, prev_term))
 }
 
-pub const MSG_LEADER_HINT: u8 = 0x09;
+pub const MSG_LEADER_HINT: u8 = clustor_wire::MSG_LEADER_HINT;
 
-pub const MSG_PLACEMENT_UPDATE: u8 = 0x80;
+pub const MSG_PLACEMENT_UPDATE: u8 = clustor_wire::MSG_PLACEMENT_UPDATE;
 
 // ── Quantum-specific message types ──────────────────────────────────────────
 
@@ -240,7 +295,11 @@ pub const KAFKA_API_CLOSE: i16 = -1;
 
 // Dedupe
 //
-// MSG_DEDUP_CHECK   `[dedup_key(20)]` or `[dedup_key(20)][phase:u8]`
+// MSG_DEDUP_CHECK   `[dedup_key(20)]`, then optionally `[phase:u8]`, then
+//                   optionally `[from:u8]`: the raft partition that
+//                   carried the publish, plus one; then optionally
+//                   `[first:u8]`, 1 for a publish sent with DUP clear
+//                   (`PUBLISH_FIRST_SEND`)
 // MSG_DEDUP_RESULT  `[dedup_key(20)][duplicate:u8][phase:u8]`
 //
 // The phase byte carries the QoS 2 protocol state the durable entry
@@ -281,10 +340,21 @@ pub const DEDUP_KEY_LEN: usize = 20;
 pub const DEDUP_PHASE_NONE: u8 = 0xFF;
 
 // Topic routing
+/// `[tenant:u32 LE][qos:u8][from:u8][topic_len:u16 LE][topic]`
+/// `[user_props][payload]`. `from` is the raft partition that carried the
+/// publish, plus one; its deliveries name it too, so one a session is still
+/// owed goes in that partition's snapshot.
 pub const MSG_TOPIC_PUBLISH: u8 = 0xA8;
+/// `[tenant:u32 LE][session_slot:u32 LE][qos:u8][worker:u8]`
+/// `[filter_len:u16 LE][filter][stream_hash:u64 LE][from:u8]`.
 pub const MSG_TOPIC_SUBSCRIBE: u8 = 0xA9;
 pub const MSG_TOPIC_UNSUBSCRIBE: u8 = 0xAC;
+/// `[session_slot:u32 LE][qos:u8][from:u8][_pad:u8;2][tenant:u32 LE]`
+/// `[topic_len:u16 LE][topic][user_props][payload]`, `from` as in
+/// [`MSG_TOPIC_PUBLISH`].
 pub const MSG_TOPIC_DELIVER: u8 = 0xAA;
+/// Where a delivery envelope says which raft partition carried it.
+pub const DELIVERY_FROM: usize = 5;
 /// The largest `MSG_TOPIC_DELIVER` envelope: a MAX_PACKET-class publish
 /// (4096-byte body) behind its delivery header. Every hop that holds one —
 /// a worker's park, `messaging`'s offline queue — holds this much.
@@ -308,13 +378,16 @@ pub const MSG_OFFLINE_ENQUEUE: u8 = 0xB0;
 /// One queued envelope drained for a session, `messaging` → worker:
 /// `[session_slot:u32 LE][env_len:u16 LE][env]`.
 pub const MSG_OFFLINE_DRAIN: u8 = 0xB1;
+/// `[tenant:u32 LE][topic_hash:u64 LE][topic_len:u16 LE][topic]`
+/// `[payload_len:u32 LE][payload][from:u8]`, `from` the raft partition that
+/// carried it, plus one. No payload clears the topic.
 pub const MSG_RETAINED_WRITE: u8 = 0xB2;
 /// Request, worker → `messaging`: `[tenant:u32 LE][session_slot:u32 LE]`
 /// `[sub_qos:u8][pattern_len:u16 LE][pattern][from:u32 LE][max:u16 LE]` —
 /// at most `max` retained entries matching `pattern`, scanning from entry
 /// `from`. Each answer, `messaging` → worker:
 /// `[tenant:u32 LE][topic_hash:u64 LE][session_slot:u32 LE][sub_qos:u8]`
-/// `[topic_len:u16 LE][topic][payload_len:u32 LE][payload]`; then
+/// `[topic_len:u16 LE][topic][payload_len:u32 LE][payload][from:u8]`; then
 /// [`MSG_RETAINED_READ_END`]. `max` is the credit the worker reserved
 /// room for, so every answer it is sent has somewhere to go.
 pub const MSG_RETAINED_READ: u8 = 0xB3;
@@ -358,16 +431,46 @@ pub const MQTT_REASON_TRY_ELSEWHERE: u8 = 0xFE;
 /// client, which has no server DISCONNECT, has its connection closed.
 pub const MQTT_REASON_PACKET_TOO_LARGE: u8 = 0x95;
 
-/// Apply-pipeline reset fan-out from `session_processor` to every
-/// apply-derived module. Body: `[reset_index:u64 LE]`. Fires when the
-/// substrate signals a snapshot install or leader-driven log
-/// truncation (detected by `session_processor` as a forward jump in
-/// the `MSG_COMMITTED_ENTRY` index sequence) — see
-/// `docs/architecture/apply_path.md` §Apply-pipeline reset. Downstream
-/// handlers (topic_engine, and messaging's dedup / retained / offline
-/// components) clear all apply-derived state; snapshot install
-/// repopulates it.
-pub const MSG_APPLY_RESET_FANOUT: u8 = 0xB5;
+// The MQTT 5 reason codes the broker refuses a CONNECT or ends a connection
+// with (MQTT 5 §2.4). The codec spells them for MQTT 3.1.1.
+pub const MQTT_REASON_MALFORMED: u8 = 0x81;
+pub const MQTT_REASON_PROTOCOL_ERROR: u8 = 0x82;
+pub const MQTT_REASON_UNSUPPORTED_VERSION: u8 = 0x84;
+pub const MQTT_REASON_BAD_CLIENT_ID: u8 = 0x85;
+pub const MQTT_REASON_UNAVAILABLE: u8 = 0x88;
+pub const MQTT_REASON_BAD_AUTH_METHOD: u8 = 0x8C;
+pub const MQTT_REASON_KEEPALIVE: u8 = 0x8D;
+pub const MQTT_REASON_TAKEN_OVER: u8 = 0x8E;
+pub const MQTT_REASON_BAD_TOPIC: u8 = 0x90;
+pub const MQTT_REASON_BAD_TOPIC_ALIAS: u8 = 0x94;
+pub const MQTT_REASON_QUOTA: u8 = 0x97;
+/// A filter the broker does not take, as its SUBACK reason code.
+pub const MQTT_REASON_BAD_FILTER: u8 = 0x8F;
+
+// Application snapshots (docs/architecture/apply_path.md §Snapshots)
+//
+// `session_processor` owns the image of each raft partition; topic_engine
+// and messaging each hold part of the state in it. Everything they hold
+// names the raft partition it came from, plus one, so 0 is "not said".
+
+/// Worker → topic_engine and messaging, in order with the ops around it:
+/// `[partition:u8][mark:u8]`, a `SNAP_MARK_*`.
+pub const MSG_SNAP_MARK: u8 = 0xE4;
+/// One image record. From either module while it exports: `[kind:u8][body]`.
+/// To messaging while an image goes in, for what no ordinary op puts back:
+/// `[kind:u8][from:u8][body]`, `from` the image's partition plus one. The
+/// body is the image's (`snapshot_image_core`), but for a queued delivery,
+/// which names its session by slot: `[session_slot:u32][ttl_ms:u64][env]`.
+pub const MSG_SNAP_RECORD: u8 = 0xE5;
+/// Every record of a module's export has been sent: `[partition:u8]`.
+pub const MSG_SNAP_END: u8 = 0xE6;
+
+/// An image of the partition is going in: what came from it is stale.
+pub const SNAP_MARK_BEGIN: u8 = 0;
+/// It is in: what it did not name goes.
+pub const SNAP_MARK_END: u8 = 1;
+/// Send what came from the partition, then [`MSG_SNAP_END`].
+pub const SNAP_MARK_EXPORT: u8 = 2;
 
 // Consumer groups & transactions
 pub const MSG_GROUP_OP: u8 = 0xB8;
@@ -586,7 +689,6 @@ pub const MSG_AUDIT_EVENT: u8 = 0xE0;
 pub const MSG_DR_SNAPSHOT_REQ: u8 = 0xE1;
 pub const MSG_DR_SNAPSHOT_RESP: u8 = 0xE2;
 pub const MSG_DR_PROMOTE: u8 = 0xE3;
-pub const MSG_METRICS_ROLLUP: u8 = 0xE8;
 
 // 0x74 and 0x75 are reserved — clustor's wire vocabulary reserves the
 // same pair, and the two id spaces meet on shared edges. Do not
@@ -618,7 +720,7 @@ pub const fn is_front_conn(conn_id: ConnId) -> bool {
 /// module's byte FIFO — same rationale as the `codec_in` fan-in fix.
 /// `peer_router` ignores the msg_type and just unwraps the conn_id
 /// prefix; `protocol` forwards the envelope verbatim.
-pub const MSG_CLIENT_FRAME: u8 = 0xEA;
+pub const MSG_CLIENT_FRAME: u8 = clustor_wire::MSG_CLIENT_FRAME;
 
 /// Transport-level connection-closed notice on the same
 /// `peer_router.cleartext → protocol::router → codec` chain as
@@ -633,27 +735,27 @@ pub const MSG_CLIENT_FRAME: u8 = 0xEA;
 /// lets every protocol release conn-keyed state (AMQP consumers, Kafka
 /// group members) deterministically instead of leaking until a timeout —
 /// and closes the conn_id-reuse cross-delivery hazard.
-pub const MSG_CONN_CLOSED: u8 = 0xEB;
+pub const MSG_CONN_CLOSED: u8 = clustor_wire::MSG_CONN_CLOSED;
 /// The client at the far end of a connection, on the same
 /// `peer_router.cleartext` chain as [`MSG_CLIENT_FRAME`], ahead of its
 /// first frame: `[conn_id:u16 LE][family:u8][addr:16][port:u16 LE]`
 /// (Fluxor's `MSG_PEER`, relabelled by the router). The MQTT anchor
 /// matches a connection the transport moved here to its staged import
 /// by it; every other consumer ignores it.
-pub const MSG_CLIENT_PEER: u8 = 0xED;
+pub const MSG_CLIENT_PEER: u8 = clustor_wire::MSG_CLIENT_PEER;
 pub const CLIENT_PEER_LEN: usize = 2 + 1 + 16 + 2;
 /// `[conn_id:2][bytes_through:u64 LE]`, transport -> anchor (relayed from
 /// Fluxor's `net_proto::MSG_HORIZON` by `peer_router`): the connection's
 /// mirrored output horizon — how many of the bytes the anchor wrote the
 /// standby holds.
-pub const MSG_CLIENT_HORIZON: u8 = 0xEE;
+pub const MSG_CLIENT_HORIZON: u8 = clustor_wire::MSG_CLIENT_HORIZON;
 pub const CLIENT_HORIZON_LEN: usize = 2 + 8;
 /// `[conn_id:2][consumer_cursor:u64 LE][in_bytes:u64 LE]`, anchor ->
 /// transport on the response edge (relayed as Fluxor's
 /// `net_proto::CMD_DELIVERED`, in order with the connection's sends): the
 /// connection's first `in_bytes` clear bytes are consumed, and the next
 /// delivery after them takes id `consumer_cursor`.
-pub const MSG_CLIENT_DELIVERED: u8 = 0xEF;
+pub const MSG_CLIENT_DELIVERED: u8 = clustor_wire::MSG_CLIENT_DELIVERED;
 pub const CLIENT_DELIVERED_LEN: usize = 2 + 8 + 8;
 /// `[conn_id:2][consumer_cursor:u64 LE][in_bytes:u64 LE][out_bytes:u64 LE]`,
 /// transport -> anchor (relayed from Fluxor's `net_proto::MSG_RESUMED`):
@@ -662,19 +764,19 @@ pub const CLIENT_DELIVERED_LEN: usize = 2 + 8 + 8;
 /// (both 0 if none was mirrored) — the bytes handed from here start at
 /// `in_bytes`, their first delivery takes `consumer_cursor` — and the
 /// output the standby holds, in `MSG_CLIENT_HORIZON`'s numbering.
-pub const MSG_CLIENT_RESUMED: u8 = 0xF0;
+pub const MSG_CLIENT_RESUMED: u8 = clustor_wire::MSG_CLIENT_RESUMED;
 pub const CLIENT_RESUMED_LEN: usize = 2 + 8 + 8 + 8;
 
 /// Ask `peer_router` to CLOSE a client connection. Payload `[conn_id:u16 LE]`.
 /// The inverse of [`MSG_CONN_CLOSED`], which is a notice; this is a
 /// command. MQTT 3.1.1 has no server-initiated DISCONNECT, so closing the
 /// socket is the only way to tell a 3.1.1 client its session moved.
-pub const MSG_CONN_CLOSE_REQUEST: u8 = 0xEC;
+pub const MSG_CONN_CLOSE_REQUEST: u8 = clustor_wire::MSG_CONN_CLOSE_REQUEST;
 
 // ── Envelope primitives ─────────────────────────────────────────────────────
 
-pub const ENVELOPE_HDR: usize = 3;
-pub const MAX_PAYLOAD: usize = 0xFFFF;
+pub const ENVELOPE_HDR: usize = clustor_wire::ENVELOPE_HDR;
+pub const MAX_PAYLOAD: usize = clustor_wire::MAX_PAYLOAD;
 
 #[inline]
 pub fn encode_header(buf: &mut [u8], msg_type: u8, payload_len: u16) -> i32 {
@@ -772,7 +874,7 @@ pub unsafe fn channel_read_msg(
 // ── Common Quantum payload helpers ──────────────────────────────────────────
 
 /// Tagged proposal envelope header size — 8 bytes for the correlation_id.
-pub const TAGGED_PROPOSAL_HDR: usize = 8;
+pub const TAGGED_PROPOSAL_HDR: usize = clustor_wire::TAGGED_PROPOSAL_HDR;
 
 /// Build a tagged proposal payload `[correlation_id:u64 LE][body]` into `dst`.
 /// Returns total bytes written or -1 if `dst` is too small.
@@ -788,7 +890,7 @@ pub fn encode_tagged_proposal(dst: &mut [u8], correlation_id: u64, body: &[u8]) 
 
 /// MSG_PROPOSAL_ASSIGNED payload size (26 bytes):
 ///   correlation_id(8 LE) + partition_id(2 LE) + wal_index(8 LE) + term(8 LE)
-pub const PROPOSAL_ASSIGNED_LEN: usize = 26;
+pub const PROPOSAL_ASSIGNED_LEN: usize = clustor_wire::PROPOSAL_ASSIGNED_LEN;
 
 /// Decode a MSG_PROPOSAL_ASSIGNED payload (26 bytes).
 /// Returns `(correlation_id, partition_id, wal_index, term)`. The
@@ -821,14 +923,21 @@ pub fn decode_proposal_assigned(buf: &[u8]) -> (u64, u16, u64, u64) {
 ///
 /// Mirrors Clustor's value. Defined here ahead of the Clustor release that
 /// carries it: the clustor-common copy this build resolves predates it.
-pub const MSG_PROPOSAL_REFUSED: u8 = 0x27;
+pub const MSG_PROPOSAL_REFUSED: u8 = clustor_wire::MSG_PROPOSAL_REFUSED;
 /// MSG_PROPOSAL_REFUSED payload size; decoded by
 /// `proposal_refusal_core::decode_refused`.
-pub const PROPOSAL_REFUSED_LEN: usize = 10;
+pub const PROPOSAL_REFUSED_LEN: usize = clustor_wire::PROPOSAL_REFUSED_LEN;
+pub const CLIENT_REJECT_FALLBACK: u8 = clustor_wire::CLIENT_REJECT_FALLBACK;
+pub const CLIENT_REJECT_NOT_LEADER: u8 = clustor_wire::CLIENT_REJECT_NOT_LEADER;
+pub const CLIENT_REJECT_NO_SPACE: u8 = clustor_wire::CLIENT_REJECT_NO_SPACE;
+pub const CLIENT_REJECT_OUTCOME_UNKNOWN: u8 = clustor_wire::CLIENT_REJECT_OUTCOME_UNKNOWN;
+pub const CLIENT_REJECT_STALE_EPOCH: u8 = clustor_wire::CLIENT_REJECT_STALE_EPOCH;
+pub const CLIENT_REJECT_THROTTLED: u8 = clustor_wire::CLIENT_REJECT_THROTTLED;
+pub const CLIENT_REJECT_TOO_LARGE: u8 = clustor_wire::CLIENT_REJECT_TOO_LARGE;
 
 /// MSG_DURABILITY_PROOF payload size (19 bytes):
 ///   partition_id(2 LE) + term(8 LE) + index(8 LE) + replica_id(1)
-pub const DURABILITY_PROOF_LEN: usize = 19;
+pub const DURABILITY_PROOF_LEN: usize = clustor_wire::DURABILITY_PROOF_LEN;
 
 /// Decode a MSG_DURABILITY_PROOF payload (19 bytes).
 /// Returns `(partition_id, term, index, replica)`.
@@ -882,6 +991,23 @@ pub fn decode_dedup_phase(buf: &[u8]) -> u8 {
     }
 }
 
+/// A MSG_DEDUP_CHECK with every field.
+pub const DEDUP_CHECK_LEN: usize = DEDUP_KEY_LEN + 3;
+
+/// Whether a MSG_DEDUP_CHECK is for a publish its client sent for the first
+/// time.
+#[inline]
+pub fn decode_dedup_first(buf: &[u8]) -> bool {
+    buf.get(DEDUP_KEY_LEN + 2).copied().unwrap_or(0) != 0
+}
+
+/// The raft partition a MSG_DEDUP_CHECK names, plus one; 0 when it names
+/// none.
+#[inline]
+pub fn decode_dedup_from(buf: &[u8]) -> u8 {
+    buf.get(DEDUP_KEY_LEN + 1).copied().unwrap_or(0)
+}
+
 /// TopicKey: (tenant_id: u32, topic_hash: u64) = 12 bytes.
 #[inline]
 pub fn encode_topic_key(buf: &mut [u8], tenant: u32, topic_hash: u64) {
@@ -901,12 +1027,7 @@ pub fn decode_topic_key(buf: &[u8]) -> (u32, u64) {
 /// FNV-1a 64-bit hash for topic matching and stream IDs.
 #[inline]
 pub fn fnv1a_64(data: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in data {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
+    clustor_wire::fnv1a_64(data)
 }
 
 // ── Virtual-shard routing keys ──────────────────────────────────────────────
@@ -921,10 +1042,8 @@ pub fn fnv1a_64(data: &[u8]) -> u64 {
 // same name cannot collide, and tenant-separated so two tenants'
 // identically-named objects stay independent.
 
-/// Size of the virtual-shard space. Mirrors clustor's `VIRTUAL_SHARDS`;
-/// both sides must agree or a shard id means different things at each
-/// end. Fixed for the life of a cluster.
-pub const VIRTUAL_SHARDS: u32 = 1 << 18;
+/// Size of the virtual-shard space. Fixed for the life of a cluster.
+pub const VIRTUAL_SHARDS: u32 = clustor_wire::VIRTUAL_SHARDS;
 
 /// Routing-key domains. The tag is hashed into the key, never sent on
 /// the wire — it exists so the domains occupy disjoint key spaces.
@@ -934,11 +1053,11 @@ pub const RKEY_KAFKA: u8 = 3;
 pub const RKEY_KAFKA_GROUP: u8 = 4;
 pub const RKEY_AMQP_QUEUE: u8 = 5;
 
-/// Reduce a routing-key hash to a virtual-shard id. Mirrors clustor's
-/// `shard_for_key`.
+/// Reduce a routing-key hash to a virtual-shard id, as `partition_router`
+/// does.
 #[inline]
 pub fn shard_for_key(key_hash: u64) -> u32 {
-    (key_hash % VIRTUAL_SHARDS as u64) as u32
+    clustor_wire::shard_for_key(key_hash)
 }
 
 /// Hash `(domain, tenant, key)` to a virtual shard.
@@ -1035,7 +1154,7 @@ pub fn shard_amqp_queue(tenant: u32, queue: &[u8]) -> u32 {
 
 /// Size of the keyed-proposal prefix. Mirrors clustor's
 /// `KEYED_PROPOSAL_HDR`.
-pub const KEYED_PROPOSAL_HDR: usize = 4;
+pub const KEYED_PROPOSAL_HDR: usize = clustor_wire::KEYED_PROPOSAL_HDR;
 
 /// Write a keyed proposal: envelope + `[shard_id:u32 LE]` + `payload`,
 /// staged into one buffer and issued as a single atomic channel write —
@@ -1077,38 +1196,72 @@ pub unsafe fn channel_write_keyed_proposal(
     total as i32
 }
 
-/// MQTT topic match: supports `+` (single-level) and `#` (multi-level) wildcards.
-/// Returns true if `pattern` matches `topic`.
+/// Whether an MQTT topic filter matches `topic` (MQTT 3.1.1 §4.7, MQTT 5
+/// §4.7): `+` is one whole level, possibly empty; `#` is the level it
+/// stands at and every one below, the parent included (`a/#` matches `a`).
+/// A filter that starts with a wildcard matches no topic that starts with
+/// `$`. `pattern` is a filter [`mqtt_filter_valid`] accepts.
 pub fn mqtt_topic_match(pattern: &[u8], topic: &[u8]) -> bool {
+    if topic.first() == Some(&b'$') && matches!(pattern.first(), Some(b'+' | b'#')) {
+        return false;
+    }
     let mut pi = 0usize;
     let mut ti = 0usize;
     while pi < pattern.len() {
-        let pc = pattern[pi];
-        if pc == b'#' {
-            // Matches rest of topic (must be at end of pattern, or after `/`)
-            return pi == pattern.len() - 1 && (pi == 0 || pattern[pi - 1] == b'/');
-        } else if pc == b'+' {
-            // Matches single topic level
-            while ti < topic.len() && topic[ti] != b'/' {
-                ti += 1;
+        if ti == topic.len() && pattern[pi..] == *b"/#" {
+            return true;
+        }
+        match pattern[pi] {
+            b'#' => return pi == pattern.len() - 1 && (pi == 0 || pattern[pi - 1] == b'/'),
+            b'+' => {
+                while ti < topic.len() && topic[ti] != b'/' {
+                    ti += 1;
+                }
             }
-            pi += 1;
-            if pi < pattern.len() && pi < pattern.len() && pattern[pi] == b'/' {
-                if ti >= topic.len() || topic[ti] != b'/' {
+            c => {
+                if ti >= topic.len() || topic[ti] != c {
                     return false;
                 }
                 ti += 1;
-                pi += 1;
             }
-        } else {
-            if ti >= topic.len() || topic[ti] != pc {
-                return false;
-            }
-            ti += 1;
-            pi += 1;
         }
+        pi += 1;
     }
     ti == topic.len()
+}
+
+/// Whether `topic` may name a PUBLISH (MQTT 5 §3.3.2.1, §4.7.3): not empty,
+/// and neither a wildcard nor a NUL in it.
+pub fn mqtt_topic_valid(topic: &[u8]) -> bool {
+    !topic.is_empty() && !topic.iter().any(|b| matches!(b, b'+' | b'#' | 0))
+}
+
+/// Whether `filter` is a topic filter (MQTT 5 §4.7.1, §4.8.2): not empty, no
+/// NUL, `#` alone in the last level, `+` alone in its level — and, for a
+/// shared subscription, a share name with no wildcard and a filter behind it.
+pub fn mqtt_filter_valid(filter: &[u8]) -> bool {
+    let plain = match filter.strip_prefix(b"$share/") {
+        Some(rest) => {
+            let Some(at) = rest.iter().position(|&b| b == b'/') else {
+                return false;
+            };
+            if !mqtt_topic_valid(&rest[..at]) {
+                return false;
+            }
+            &rest[at + 1..]
+        }
+        None => filter,
+    };
+    if plain.is_empty() {
+        return false;
+    }
+    let last = plain.len() - 1;
+    plain.iter().enumerate().all(|(i, &b)| match b {
+        0 => false,
+        b'+' => (i == 0 || plain[i - 1] == b'/') && (i == last || plain[i + 1] == b'/'),
+        b'#' => i == last && (i == 0 || plain[i - 1] == b'/'),
+        _ => true,
+    })
 }
 
 // ── Canonical proposal envelope (Quantum apply-side state machine) ──────────
@@ -1151,7 +1304,8 @@ pub const QPROP_VERSION_V1: u8 = 1;
 /// block between `topic` and `payload` (MQTT 5 §3.3.2.3.7 User
 /// Property propagation). All other op-bodies are bit-identical
 /// between V1 and V2; the version is per-proposal so callers can
-/// keep emitting V1 for ops that haven't changed shape. Replay
+/// keep emitting V1 for ops that haven't changed shape. QOP_SUBSCRIBE
+/// and QOP_UNSUBSCRIBE V2 carry every filter of their packet. Replay
 /// support: apply-side parsers MUST honour both V1 and V2 forever —
 /// any new V3 must keep this rule. See
 /// `docs/architecture/apply_path.md` §Canonical proposal format.
@@ -1196,7 +1350,12 @@ pub const QPROP_TAGGED_HDR_LEN: usize = TAGGED_PROPOSAL_HDR + QPROP_HEADER_LEN;
 /// After the Will section (or after the bare `will_flag == 0` byte
 /// when no Will is present), the trailer continues with the MQTT 5
 /// SessionExpiryInterval and ReceiveMaximum:
-///   `[session_expiry_s:u32 LE][receive_maximum:u16 LE]`
+///   `[session_expiry_s:u32 LE][receive_maximum:u16 LE]
+///    [correlation:u64 LE][origin:u8]`
+/// `correlation` is the tag the proposal was made under: the worker that
+/// made it, and only it, still holds that tag when the entry applies, and
+/// answers its client then (CONNACK). `origin` is the replica id of the
+/// node the client is connected to.
 /// MQTT 3.1.1 connections are normalised propose-side to
 /// `session_expiry_s = u32::MAX` for clean_session=0 (treated as
 /// "never expire" — the sweep skips them) and `0` for clean_session=1
@@ -1219,7 +1378,14 @@ pub const QOP_CONNECT: u8 = 0x01;
 /// leader's local slot index and not portable across nodes; apply-side
 /// handlers look up by `(tenant, stream_hash)` instead.
 ///
-/// Op-body: `[reason:u8][stream_hash:u64 LE]` (see `QDISC_REASON_*`).
+/// Op-body: `[reason:u8][stream_hash:u64 LE][connect_index:u64 LE]
+/// [has_expiry:u8][session_expiry_s:u32 LE]` (see `QDISC_REASON_*`).
+/// `connect_index` is the log index of the CONNECT whose connection this
+/// ends: a later CONNECT has taken the session over when it is not the
+/// session's, and the entry then ends nothing. 0, or a body that stops
+/// before it, ends whatever connection the session has. With `has_expiry`
+/// the Session Expiry Interval an MQTT 5 DISCONNECT gave replaces the
+/// session's.
 pub const QOP_DISCONNECT: u8 = 0x02;
 
 /// PUBLISH: protocol-neutral publish. The `stream_hash + session_generation`
@@ -1247,7 +1413,15 @@ pub const QOP_DISCONNECT: u8 = 0x02;
 /// `MAX_USER_PROP_VAL_LEN` (defined in `session_processor`) reject
 /// oversized inputs at propose time so apply / topic_engine never
 /// see runaway sizes.
+///
+/// `pub_qos` carries the QoS in its low two bits and
+/// [`PUBLISH_FIRST_SEND`] above them.
 pub const QOP_PUBLISH: u8 = 0x03;
+
+/// Set in a QoS 1/2 QOP_PUBLISH's `pub_qos`: the client sent it with DUP
+/// clear, so under a packet id whose last use is complete it is a new
+/// message, not a retransmission (MQTT 5 §3.3.1.1, §2.2.1).
+pub const PUBLISH_FIRST_SEND: u8 = 0x80;
 
 /// The largest QOP_PUBLISH op body a QoS 1+ publish may carry: the apply
 /// side holds each one, commit-gated, in a stash slot of this size
@@ -1331,17 +1505,31 @@ pub const MQTT5_PUBLISH_FRAMING_MIN: usize = 1 + 1 + 2 + 2 + 1;
 /// [`RAFT_ENTRY_MAX`].
 pub const MQTT5_MAX_PACKET: usize = RAFT_ENTRY_MAX - QOS1_ENTRY_FIXED + MQTT5_PUBLISH_FRAMING_MIN;
 
-/// SUBSCRIBE: add a subscription for the session identified by
-/// `stream_hash` to `topic`. Apply-side handlers look up the local
-/// session_slot by `(tenant, stream_hash)`.
+/// The Receive Maximum the broker's MQTT 5 CONNACK advertises (MQTT 5
+/// §3.2.2.3.3): the client's QoS 1/2 publishes the broker tracks at once —
+/// `session_processor`'s in-flight table per session.
+pub const MQTT5_RECEIVE_MAXIMUM: u16 = 16;
+
+/// SUBSCRIBE: add subscriptions for the session identified by
+/// `stream_hash`, every filter of one SUBSCRIBE packet in one entry.
+/// Apply-side handlers look up the local session_slot by
+/// `(tenant, stream_hash)`.
 ///
-/// Op-body: `[req_qos:u8][stream_hash:u64 LE][topic_len:u16 BE][topic]`.
+/// V2 op-body: `[stream_hash:u64 LE][correlation:u64 LE]` then per filter
+/// `[qos:u8][len:u16 BE][filter]`; `correlation` as in `QOP_CONNECT`, for
+/// the SUBACK. A `qos` with bit 7 set is a filter the broker refused, kept
+/// in its place as that filter's SUBACK reason code.
+///
+/// V1 op-body, one filter: `[req_qos:u8][stream_hash:u64 LE]
+/// [topic_len:u16 BE][topic]`.
 pub const QOP_SUBSCRIBE: u8 = 0x04;
 
-/// UNSUBSCRIBE: remove `topic` from the subscriptions of the session
+/// UNSUBSCRIBE: remove filters from the subscriptions of the session
 /// identified by `stream_hash`.
 ///
-/// Op-body: `[stream_hash:u64 LE][topic_len:u16 BE][topic]`.
+/// V2 op-body: as `QOP_SUBSCRIBE`'s.
+///
+/// V1 op-body, one filter: `[stream_hash:u64 LE][topic_len:u16 BE][topic]`.
 pub const QOP_UNSUBSCRIBE: u8 = 0x05;
 
 /// PUBREL: drive the QoS 2 phase transition for the publisher
@@ -1534,6 +1722,12 @@ pub const QDISC_REASON_KEEPALIVE: u8 = 1;
 
 /// Operator / admin-driven forced disconnect.
 pub const QDISC_REASON_FORCED: u8 = 2;
+
+/// The connection closed with no DISCONNECT.
+pub const QDISC_REASON_LOST: u8 = 3;
+
+/// An MQTT 5 DISCONNECT that asks for the Will (reason code 0x04).
+pub const QDISC_REASON_WITH_WILL: u8 = 4;
 
 // ── Encoders / decoders ─────────────────────────────────────────────────────
 

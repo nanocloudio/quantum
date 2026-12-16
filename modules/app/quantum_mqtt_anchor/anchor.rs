@@ -2030,15 +2030,18 @@ pub unsafe fn step(a: &mut Anchor, sys: &SyscallTable, now: u64) {
     }
 }
 
-/// Fill the component's metric payload.
-pub fn metrics(a: &Anchor, m: &mut [u8; 24]) -> usize {
-    m[0..4].copy_from_slice(&a.attached.to_le_bytes());
-    m[4..8].copy_from_slice(&a.swaps.to_le_bytes());
-    m[8..12].copy_from_slice(&a.relocated.to_le_bytes());
-    m[12..16].copy_from_slice(&a.refused.to_le_bytes());
-    m[16..20].copy_from_slice(&a.cursor_mismatch.to_le_bytes());
-    m[20..24].copy_from_slice(&a.hold_overflows.to_le_bytes());
-    24
+/// What this component reports on the telemetry ring. The manifest lists
+/// these names, in this order.
+pub fn samples(a: &Anchor) -> [super::ring_metrics::Sample; 6] {
+    use super::ring_metrics;
+    [
+        ring_metrics::counter("attached", i64::from(a.attached)),
+        ring_metrics::counter("swaps", i64::from(a.swaps)),
+        ring_metrics::counter("relocated", i64::from(a.relocated)),
+        ring_metrics::counter("handoffs_refused", i64::from(a.refused)),
+        ring_metrics::counter("cursor_mismatch", i64::from(a.cursor_mismatch)),
+        ring_metrics::counter("hold_overflows", i64::from(a.hold_overflows)),
+    ]
 }
 
 /// Log the anchor's `[anchor] hb` line: attachments and relocations,

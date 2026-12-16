@@ -1,6 +1,6 @@
 //! Shared logic for the quantum off-DUT benchmark harness, mirroring
 //! clustor-bench: parsing
-//! the binary `/metrics` export, a minimal HTTP/1.1 client, a hand-rolled
+//! `fluxor-collect`'s Prometheus text, a minimal HTTP/1.1 client, a hand-rolled
 //! JSON writer, and a log-linear latency histogram with
 //! coordinated-omission-aware percentiles. Std-only, no external crates, so it
 //! builds on an offline driver host.
@@ -10,101 +10,90 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
-/// `/metrics` binary export framing — mirrors `modules/common/wire.rs`:
-/// `[magic:u8=0xC7][version:u8][count:u16 LE]` then `count` × 14-byte records
-/// `[module_id:u8][partition_id:u16 LE][metric_id:u16 LE][kind:u8][value:i64 LE]`.
-pub const EXPORT_MAGIC: u8 = 0xC7;
-pub const EXPORT_HDR: usize = 4;
-pub const RECORD_LEN: usize = 14;
-
-/// Metric kinds (mirror `wire::METRIC_KIND_*`).
-pub const KIND_COUNTER: u8 = 0;
-pub const KIND_GAUGE: u8 = 1;
-pub const KIND_HISTOGRAM: u8 = 2;
-
-/// One decoded metric record.
+/// What a reading is, from its family's `# TYPE` line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Sample {
-    pub module_id: u8,
-    pub partition_id: u16,
-    pub metric_id: u16,
-    pub kind: u8,
-    pub value: i64,
+pub enum Kind {
+    Counter,
+    Gauge,
+    /// One of a histogram's `_bucket`, `_count` or `_sum` series, each a
+    /// running total.
+    Histogram,
 }
 
-/// Stable key for a metric across scrapes.
-pub type Key = (u8, u16, u16);
-
-impl Sample {
-    pub fn key(&self) -> Key {
-        (self.module_id, self.partition_id, self.metric_id)
-    }
-}
-
-/// Decode a binary `/metrics` export body into its records. Returns an error
-/// string on a bad magic, truncated header, or short record stream.
-pub fn parse_export(body: &[u8]) -> Result<Vec<Sample>, String> {
-    if body.len() < EXPORT_HDR {
-        return Err(format!("export too short: {} bytes", body.len()));
-    }
-    if body[0] != EXPORT_MAGIC {
-        return Err(format!("bad export magic: 0x{:02X}", body[0]));
-    }
-    let version = body[1];
-    let count = u16::from_le_bytes([body[2], body[3]]) as usize;
-    let mut out = Vec::with_capacity(count);
-    let mut off = EXPORT_HDR;
-    for i in 0..count {
-        if off + RECORD_LEN > body.len() {
-            return Err(format!(
-                "record {i}/{count} runs past body end ({} bytes, version {version})",
-                body.len()
-            ));
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Counter => "counter",
+            Kind::Gauge => "gauge",
+            Kind::Histogram => "histogram",
         }
-        let r = &body[off..off + RECORD_LEN];
-        out.push(Sample {
-            module_id: r[0],
-            partition_id: u16::from_le_bytes([r[1], r[2]]),
-            metric_id: u16::from_le_bytes([r[3], r[4]]),
-            kind: r[5],
-            value: i64::from_le_bytes([r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13]]),
-        });
-        off += RECORD_LEN;
     }
-    Ok(out)
+
+    /// Whether two scrapes are read as a difference.
+    pub fn is_total(self) -> bool {
+        self != Kind::Gauge
+    }
 }
 
-/// A point-in-time scrape, keyed for delta computation.
+/// One scrape of `fluxor-collect`'s Prometheus text, keyed by series: the
+/// metric's name with its labels, as the text spells them.
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
-    pub by_key: BTreeMap<Key, Sample>,
+    pub by_series: BTreeMap<String, (Kind, i64)>,
 }
 
 impl Snapshot {
-    pub fn from_samples(samples: &[Sample]) -> Self {
-        let mut by_key = BTreeMap::new();
-        for s in samples {
-            by_key.insert(s.key(), *s);
+    /// Read the text. A line that is neither a comment nor a sample of a
+    /// family whose `# TYPE` came first is an error: it is not this format.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut by_series = BTreeMap::new();
+        let mut family = ("", Kind::Gauge);
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if let Some(rest) = line.strip_prefix("# TYPE ") {
+                let (name, kind) = rest
+                    .split_once(' ')
+                    .ok_or_else(|| format!("bad TYPE line: {line}"))?;
+                let kind = match kind {
+                    "counter" => Kind::Counter,
+                    "gauge" => Kind::Gauge,
+                    "histogram" => Kind::Histogram,
+                    other => return Err(format!("unknown kind {other:?}: {line}")),
+                };
+                family = (name, kind);
+                continue;
+            }
+            if line.starts_with('#') {
+                continue;
+            }
+            let (series, value) = line
+                .rsplit_once(' ')
+                .ok_or_else(|| format!("bad sample line: {line}"))?;
+            if family.0.is_empty() || !series.starts_with(family.0) {
+                return Err(format!("a sample with no TYPE line: {line}"));
+            }
+            let value: f64 = value
+                .parse()
+                .map_err(|e| format!("bad value ({e}): {line}"))?;
+            by_series.insert(series.to_string(), (family.1, value as i64));
         }
-        Snapshot { by_key }
+        Ok(Snapshot { by_series })
     }
 
-    pub fn get(&self, key: Key) -> Option<i64> {
-        self.by_key.get(&key).map(|s| s.value)
+    pub fn get(&self, series: &str) -> Option<i64> {
+        self.by_series.get(series).map(|&(_, v)| v)
     }
 
-    /// Delta of a COUNTER between two scrapes (end - start, clamped at 0 so a
-    /// counter reset reads as 0 rather than a negative spike).
-    pub fn counter_delta(&self, start: &Snapshot, key: Key) -> i64 {
-        let end = self.get(key).unwrap_or(0);
-        let beg = start.get(key).unwrap_or(0);
-        (end - beg).max(0)
+    /// How far a running total moved between two scrapes (clamped at 0, so
+    /// a restarted node's reset reads as 0 and not as a negative spike).
+    pub fn delta(&self, start: &Snapshot, series: &str) -> i64 {
+        let end = self.get(series).unwrap_or(0);
+        let beg = start.get(series).unwrap_or(0);
+        end.saturating_sub(beg).max(0)
     }
 }
 
 /// Minimal HTTP/1.1 GET. Returns the response body bytes. Honours
-/// `Content-Length`; falls back to read-to-EOF if absent. Binary-safe (the
-/// `/metrics` body is a binary record stream, not text).
+/// `Content-Length`; falls back to read-to-EOF if absent.
 pub fn http_get(addr: &str, path: &str, timeout: Duration) -> Result<Vec<u8>, String> {
     let mut stream = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
     stream
@@ -361,4 +350,50 @@ pub fn fnv1a64(data: &[u8]) -> u64 {
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEXT: &str = "\
+# TYPE fluxor_apply_index gauge
+fluxor_apply_index{module=\"consensus\",module_index=\"7\"} 4001
+# TYPE fluxor_commit_advances_total counter
+fluxor_commit_advances_total{module=\"consensus\",module_index=\"7\"} 100
+# TYPE fluxor_fsync_latency_us histogram
+fluxor_fsync_latency_us_bucket{module=\"durability\",module_index=\"8\",le=\"+Inf\"} 9
+";
+
+    #[test]
+    fn reads_each_kind_by_its_series() {
+        let s = Snapshot::parse(TEXT).unwrap();
+        let kinds: Vec<_> = s.by_series.values().copied().collect();
+        assert_eq!(
+            kinds,
+            [
+                (Kind::Gauge, 4001),
+                (Kind::Counter, 100),
+                (Kind::Histogram, 9)
+            ]
+        );
+    }
+
+    #[test]
+    fn refuses_what_is_not_the_text_format() {
+        assert!(Snapshot::parse("fluxor_apply_index 1").is_err());
+        assert!(Snapshot::parse("# TYPE a gauge\na").is_err());
+        assert!(Snapshot::parse("# TYPE a gauge\na x").is_err());
+        assert!(Snapshot::parse("# TYPE a thermometer\na 1").is_err());
+    }
+
+    #[test]
+    fn a_total_that_went_back_reads_as_no_movement() {
+        let series = "fluxor_commit_advances_total{module=\"consensus\",module_index=\"7\"}";
+        let start = Snapshot::parse(TEXT).unwrap();
+        let reset = Snapshot::parse(&TEXT.replace("} 100", "} 50")).unwrap();
+        let later = Snapshot::parse(&TEXT.replace("} 100", "} 130")).unwrap();
+        assert_eq!(reset.delta(&start, series), 0);
+        assert_eq!(later.delta(&start, series), 30);
+    }
 }

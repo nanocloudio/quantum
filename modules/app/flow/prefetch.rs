@@ -129,15 +129,13 @@ pub unsafe fn on_lag(p: &mut Prefetch, sys: &SyscallTable, payload: &[u8]) {
     }
 }
 
-/// Fill the component's metric payload. Returns the byte count.
-pub fn metrics(p: &Prefetch, m: &mut [u8; 28]) -> usize {
-    m[0..4].copy_from_slice(&p.credit_updates.to_le_bytes());
-    let mut active = 0u32;
-    for i in 0..MAX_CONSUMERS {
-        if p.consumers[i].active == 1 {
-            active += 1;
-        }
-    }
-    m[4..8].copy_from_slice(&active.to_le_bytes());
-    8
+/// What this component reports on the telemetry ring. The manifest lists
+/// these names, in this order.
+pub fn samples(p: &Prefetch) -> [super::ring_metrics::Sample; 2] {
+    use super::ring_metrics;
+    let active = p.consumers.iter().filter(|c| c.active == 1).count() as u32;
+    [
+        ring_metrics::counter("credit_updates", i64::from(p.credit_updates)),
+        ring_metrics::gauge("consumers_active", i64::from(active)),
+    ]
 }

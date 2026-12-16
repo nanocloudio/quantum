@@ -16,15 +16,12 @@ name = "routing_in"
 direction = "input"
 content_type = "OctetStream"
 
+# Deliveries, and this module's part of a snapshot (`MSG_SNAP_RECORD`,
+# `MSG_SNAP_END`) when the session processor captures a partition.
 [[ports]]
 name = "deliver_out"
 direction = "output"
 content_type = "OctetStream"
-[[ports]]
-name = "metrics"
-direction = "output"
-content_type = "OctetStream"
-
 # Deliveries for subscriptions held by session worker 1 — the standby of
 # an anchor-preserved handoff pair (docs/architecture/session_continuity.md).
 # A subscription records the worker that holds its session (byte 9 of the
@@ -38,10 +35,15 @@ direction = "output"
 content_type = "OctetStream"
 
 [observability]
+# On the kernel telemetry ring: an id is a position in this list, which is
+# each component's `samples()` in turn. `tests/harness/tests/ring_manifest.rs`
+# holds the two to each other.
 metrics = [
-    "bytes_in",
-    "bytes_out",
+    # routing table, fan-out and placement fencing
     "subscriptions",
     "publishes_routed",
-    "wildcard_matches",
+    "deliveries",
+    "shared_deliveries",
+    "routing_fenced",
+    "routing_stale",
 ]
