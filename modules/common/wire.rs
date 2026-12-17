@@ -114,11 +114,15 @@ pub fn encode_partitioned_header(
 pub const ROUTED_HDR: usize = clustor_wire::ROUTED_HDR;
 pub const ROUTED_PARTITIONED_HDR: usize = clustor_wire::ROUTED_PARTITIONED_HDR;
 pub const RPC_EPOCH_LEN: usize = clustor_wire::RPC_EPOCH_LEN;
-/// The first bytes of the records the control plane reads from the log.
-pub const EPOCH_CMD_MAGIC: [u8; 2] = clustor_wire::EPOCH_CMD_MAGIC;
-pub const MIG_CMD_MAGIC: [u8; 2] = clustor_wire::MIG_CMD_MAGIC;
-pub const SHARD_MAP_CMD_MAGIC: [u8; 2] = clustor_wire::SHARD_MAP_CMD_MAGIC;
-pub const TENANT_CMD_MAGIC: [u8; 2] = clustor_wire::TENANT_CMD_MAGIC;
+/// What a log entry of Clustor's is: every one begins `[0xFF][kind]`, and
+/// nothing of Quantum's may begin `0xFF`.
+pub type RecordKind = clustor_wire::RecordKind;
+pub const RECORD_TAG_LEN: usize = clustor_wire::RECORD_TAG_LEN;
+const _: () = assert!(
+    QPROP_VERSION_V1 != clustor_wire::RECORD_LEAD
+        && QPROP_VERSION_V2 != clustor_wire::RECORD_LEAD
+        && QA_SWAP_RECORD_MAGIC[0] != clustor_wire::RECORD_LEAD
+);
 
 pub const MSG_CP_PROOF: u8 = clustor_wire::MSG_CP_PROOF;
 pub const MSG_CACHE_STATE: u8 = clustor_wire::MSG_CACHE_STATE;
@@ -1053,6 +1057,7 @@ pub const CLIENT_REJECT_FALLBACK: u8 = clustor_wire::CLIENT_REJECT_FALLBACK;
 pub const CLIENT_REJECT_NOT_LEADER: u8 = clustor_wire::CLIENT_REJECT_NOT_LEADER;
 pub const CLIENT_REJECT_NO_SPACE: u8 = clustor_wire::CLIENT_REJECT_NO_SPACE;
 pub const CLIENT_REJECT_OUTCOME_UNKNOWN: u8 = clustor_wire::CLIENT_REJECT_OUTCOME_UNKNOWN;
+pub const CLIENT_REJECT_RESERVED: u8 = clustor_wire::CLIENT_REJECT_RESERVED;
 pub const CLIENT_REJECT_STALE_EPOCH: u8 = clustor_wire::CLIENT_REJECT_STALE_EPOCH;
 pub const CLIENT_REJECT_THROTTLED: u8 = clustor_wire::CLIENT_REJECT_THROTTLED;
 pub const CLIENT_REJECT_TOO_LARGE: u8 = clustor_wire::CLIENT_REJECT_TOO_LARGE;

@@ -253,11 +253,11 @@ this surface.
 
 | Substrate primitive | Quantum op(s) | Consumer |
 |---|---|---|
-| `proposals` (untagged): at most once, and nobody is told of a loss | QoS 0 `QOP_PUBLISH`, `acks=0` `QOP_KAFKA_PRODUCE`, non-confirm `QOP_AMQP_PUBLISH` | `session_processor` |
+| `proposals` (untagged): at most once, and nobody is told of a loss. A partition that has taken nothing for two election timeouts has its untagged proposals dropped and counted by Clustor (`raft_proposals_dropped_stalled`) | QoS 0 `QOP_PUBLISH`, `acks=0` `QOP_KAFKA_PRODUCE`, non-confirm `QOP_AMQP_PUBLISH` | `session_processor` |
 | `proposals_tagged`: a refusal is answered | Every other op | `session_processor` |
 | `proposal_assigned` (echo) | Binds `correlation_id → (session_slot, packet_id, op)`; emits `MSG_ACK_REGISTER`. A `MSG_PROPOSAL_REFUSED` `[correlation_id][status][leader]` instead frees the correlation at once and fails the operation (MQTT: DISCONNECT with the mapped reason, the client resends; Kafka: the partition's error; AMQP: Basic.Nack; OffsetCommit: every partition `REQUEST_TIMED_OUT`), counted as `proposals_refused_raft` | `session_processor` → `flow`'s ack component (assignments only) |
 | `committed_entries` | Sole apply-side translation of session / dedup / retained / offline / topic state | `session_processor.committed_in` — the stream's ONLY consumer |
-| `session_processor.cp_out` | Every committed entry that is not a Quantum op (epoch, migration, admin, config records), re-emitted verbatim as `MSG_COMMITTED_ENTRY` | `control_plane.committed_entries` |
+| `session_processor.cp_out` | Every committed entry that is not a Quantum op: Clustor's own (epoch, migration, tenant, shard map, admin, config), which all begin `0xFF`, and the anchor swap record; re-emitted verbatim as `MSG_COMMITTED_ENTRY` | `control_plane.committed_entries` |
 | `durable_horizon` (commit horizon) | With the applied term runs `session_processor` reports (`MSG_ACK_APPLIED`), resolves each registration's `(wal_index, term)`: drives `MSG_ACK_EMIT` → PUBACK / PUBREC / PUBCOMP, or a failure status when another term's entry committed at the index | `flow`'s ack component |
 | Snapshot capture / install | The state of one partition ([Snapshots](#snapshots)) | `session_processor`, with `topic_engine` and `messaging` |
 

@@ -30,8 +30,6 @@ platform:
 
 modules:                 # every module in the graph, with parameters
   - name: consensus
-    params:
-      proposal_batch_timeout_ms: 1
   - name: durability
     params:
       fsync_mode: 1
@@ -68,7 +66,7 @@ layer below them changes.
 
 Each entry under `modules` names a module and may set parameters the
 module's `manifest.toml` declares — for example
-`durability.fsync_mode` and `consensus.proposal_batch_timeout_ms`.
+`durability.fsync_mode` and `consensus.forward_proposals`.
 Parameters left unset take the manifest default. `fluxor build
 --check` rejects unknown parameters and unsatisfied port wiring.
 

@@ -7,14 +7,15 @@
 // MSG_PROPOSAL_ASSIGNED once it is in a log, or with MSG_PROPOSAL_REFUSED
 // `[correlation_id:u64 LE][status:u8][leader_id:u8]` when it is not — a
 // follower that forwarded it heard no leader for its hold, the leader
-// pushed back, was frozen, or found it too large. No assignment follows a
+// pushed back, was frozen, or found it too large or reserved. No assignment follows a
 // refusal, so the correlation it names is freed at once and the operation
 // waiting on it is failed now, in its protocol's terms, rather than left to
 // a timeout that may never come.
 //
 // Every refusal is "not appended anywhere" except `OUTCOME_UNKNOWN`: the
 // forward reached a leader that may have appended it and none could say.
-// Each answer below is one a client may retry — and a retry is exact for
+// Each answer below is one a client may retry, but for an entry too large or
+// reserved, which would be refused again — and a retry is exact for
 // MQTT (the client resends under the same packet id, which the broker
 // deduplicates) — so that case is answered like the others rather than
 // claimed committed or claimed lost.
@@ -48,13 +49,18 @@ pub const REFUSED_FALLBACK: u8 = 0x04;
 pub const REFUSED_TOO_LARGE: u8 = 0x06;
 pub const REFUSED_OUTCOME_UNKNOWN: u8 = 0x07;
 pub const REFUSED_NO_SPACE: u8 = 0x08;
+/// The body begins as Clustor's own log entries do. Final. No proposal of
+/// Quantum's can (`wire.rs` asserts it), so this one says a module is wrong.
+pub const REFUSED_RESERVED: u8 = 0x09;
 
 /// MQTT 5 reason codes a refused publish disconnects with.
+pub const MQTT_REASON_IMPLEMENTATION_SPECIFIC: u8 = 0x83;
 pub const MQTT_REASON_SERVER_BUSY: u8 = 0x89;
 pub const MQTT_REASON_PACKET_TOO_LARGE: u8 = 0x95;
 pub const MQTT_REASON_QUOTA_EXCEEDED: u8 = 0x97;
 
 /// Kafka error codes a refused produce or offset commit answers with.
+pub const KERR_UNKNOWN_SERVER_ERROR: i16 = -1;
 pub const KERR_NOT_LEADER_OR_FOLLOWER: i16 = 6;
 pub const KERR_REQUEST_TIMED_OUT: i16 = 7;
 pub const KERR_MESSAGE_TOO_LARGE: i16 = 10;
@@ -73,6 +79,7 @@ pub fn mqtt_disconnect_reason(status: u8) -> u8 {
     match status {
         REFUSED_THROTTLED | REFUSED_NO_SPACE => MQTT_REASON_QUOTA_EXCEEDED,
         REFUSED_TOO_LARGE => MQTT_REASON_PACKET_TOO_LARGE,
+        REFUSED_RESERVED => MQTT_REASON_IMPLEMENTATION_SPECIFIC,
         _ => MQTT_REASON_SERVER_BUSY,
     }
 }
@@ -81,7 +88,8 @@ pub fn mqtt_disconnect_reason(status: u8) -> u8 {
 /// refused: no leader, or one that has moved on, is
 /// `NOT_LEADER_OR_FOLLOWER` (the producer refreshes metadata and retries), an
 /// oversize entry `MESSAGE_TOO_LARGE` (it splits the batch), a full disk
-/// `KAFKA_STORAGE_ERROR` (it retries), and backpressure, a frozen leader or an unknown outcome
+/// `KAFKA_STORAGE_ERROR` (it retries), a reserved one the final
+/// `UNKNOWN_SERVER_ERROR`, and backpressure, a frozen leader or an unknown outcome
 /// `REQUEST_TIMED_OUT` — Kafka's own "may or may not have been written",
 /// which an idempotent producer retries exactly.
 pub fn kafka_produce_error(status: u8) -> i16 {
@@ -89,6 +97,7 @@ pub fn kafka_produce_error(status: u8) -> i16 {
         REFUSED_NOT_LEADER | REFUSED_STALE_EPOCH => KERR_NOT_LEADER_OR_FOLLOWER,
         REFUSED_TOO_LARGE => KERR_MESSAGE_TOO_LARGE,
         REFUSED_NO_SPACE => KERR_STORAGE_ERROR,
+        REFUSED_RESERVED => KERR_UNKNOWN_SERVER_ERROR,
         _ => KERR_REQUEST_TIMED_OUT,
     }
 }

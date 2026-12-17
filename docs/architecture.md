@@ -103,7 +103,7 @@ consumes them:
 | Module | Domain | Role in the quantum graph |
 |--------|--------|---------------------------|
 | `peer_router` | network | Wire demux between the peer path (→ `consensus`) and the client path (→ `protocol` and `gateway`); owns the TCP listener. |
-| `consensus` | consensus | Raft FSM: proposal batching, replication, quorum commit, ordered and deduplicated apply delivery. Quantum's `session_processor` is the apply consumer. See [the propose/apply seam](architecture/apply_path.md). |
+| `consensus` | consensus | Raft FSM: proposal intake, replication, quorum commit, ordered and deduplicated apply delivery. Quantum's `session_processor` is the apply consumer. See [the propose/apply seam](architecture/apply_path.md). |
 | `durability` | consensus | Segment WAL with per-entry or grouped fsync (`fsync_mode`, `group_window_ms`, `group_max_pending`), durability-proof emission on `quorum_durable`, snapshots. |
 | `gateway` | apply | Generic request envelope and credit-gated admission: consumes tokens on `credit_supply`, emits over-envelope requests on `rejected`. |
 | `admission` | apply | Control-plane proof cache FSM (Fresh/Cached/Stale/Expired) and the dual-token PID controller for proposal admission; emits `credits` and drives `consensus.cp_state`. See [architecture/flow_control.md](architecture/flow_control.md). |

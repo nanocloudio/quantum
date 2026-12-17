@@ -296,18 +296,19 @@ pub fn takes_record(s: &ModuleState) -> bool {
 /// How many of a control-plane record's first bytes say what it replaces,
 /// or `None` for an entry nobody reads the latest of.
 fn control_key(b: &[u8]) -> Option<usize> {
-    let magic = b.first_chunk::<2>()?;
-    let n = if *magic == wire::EPOCH_CMD_MAGIC {
-        2
-    } else if *magic == wire::TENANT_CMD_MAGIC || *magic == wire::SHARD_MAP_CMD_MAGIC {
+    use wire::RecordKind;
+    const TAG: usize = wire::RECORD_TAG_LEN;
+    let n = if RecordKind::RoutingEpoch.begins(b) {
+        TAG
+    } else if RecordKind::TenantQuota.begins(b) || RecordKind::ShardMap.begins(b) {
         // The tenant, or the shard.
-        2 + 4
-    } else if *magic == wire::MIG_CMD_MAGIC {
+        TAG + 4
+    } else if RecordKind::Migration.begins(b) {
         // The migration. The record that made it active is kept beside its
         // latest: reading it is what moves the shards.
-        match b.get(2 + 8) {
-            Some(&wire::MIG_ACTIVE) => 2 + 8 + 1,
-            _ => 2 + 8,
+        match b.get(TAG + 8) {
+            Some(&wire::MIG_ACTIVE) => TAG + 8 + 1,
+            _ => TAG + 8,
         }
     } else if b.starts_with(&wire::QA_SWAP_RECORD_MAGIC) {
         // The anchor.

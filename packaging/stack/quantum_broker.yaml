@@ -86,9 +86,6 @@ modules:
     listen_port: ${param:listen_port}
   - name: partition_router
   - name: consensus
-    # 1 ms proposal batching: the default 10 ms put a ~100 batch/s pacing
-    # floor under every durable acknowledgement.
-    proposal_batch_timeout_ms: 1
   - name: durability
     fsync_mode: 1
     group_window_ms: 0

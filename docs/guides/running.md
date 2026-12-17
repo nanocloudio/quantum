@@ -64,8 +64,6 @@ modules:
   - name: peer_router
   - name: partition_router
   - name: consensus
-    params:
-      proposal_batch_timeout_ms: 1
   - name: durability
     params:
       fsync_mode: 1

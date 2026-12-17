@@ -277,6 +277,7 @@ const _: () = assert!(
         && refusal::REFUSED_TOO_LARGE == wire::CLIENT_REJECT_TOO_LARGE
         && refusal::REFUSED_OUTCOME_UNKNOWN == wire::CLIENT_REJECT_OUTCOME_UNKNOWN
         && refusal::REFUSED_NO_SPACE == wire::CLIENT_REJECT_NO_SPACE
+        && refusal::REFUSED_RESERVED == wire::CLIENT_REJECT_RESERVED
 );
 const _: () = assert!(term::STATUS_SUPERSEDED == refusal::REFUSED_NOT_LEADER);
 const _: () = assert!(term::STATUS_UNKNOWN == refusal::REFUSED_OUTCOME_UNKNOWN);
@@ -634,7 +635,7 @@ const KERR_OFFSET_OUT_OF_RANGE: i16 = 1;
 
 /// Largest record batch accepted per Produce request. The clustor
 /// substrate pins log entries at ~2 KiB end to end (raft
-/// PROPOSAL_BATCH_CAP, wal MEMORY_ENTRY_BODY_CAP, and the replay
+/// ENTRY_BODY_CAP, wal MEMORY_ENTRY_BODY_CAP, and the replay
 /// validator all use 2048); a proposal that can't fit is dropped after
 /// the ack path is armed, which reads as silent loss. Enforce the
 /// ceiling here with MESSAGE_TOO_LARGE so producers fail fast and
