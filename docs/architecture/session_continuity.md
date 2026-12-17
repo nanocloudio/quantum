@@ -44,7 +44,11 @@ Quantum keys a session by `tenant:client_id` and routes responses by
 mapping is single-valued in both directions and lives in
 `session_identity_core.rs`:
 
-    session_id = [anchor_id:8][conn_id:2 BE][attach_generation:4 BE][0:2]
+<p align="center">
+  <img src="../diagrams/session-id.svg"
+       alt="The 16-byte session id: anchor_id 8 bytes at 0, conn_id u16 big-endian at 8, attach_generation u32 big-endian at 10, two zero bytes at 14."
+       width="920">
+</p>
 
 The anchor mints it at the connection's first classified bytes.
 `attach_generation` is an anchor-wide counter, so an id is never reused
@@ -242,6 +246,18 @@ that already holds it answers PUBREC again (§4.3.3). A QoS 2 delivery
 already released goes out as its PUBREL, never as the PUBLISH: the
 receiver may have handed the message on and forgotten the packet id at
 PUBREL, and a second PUBLISH would then be a second copy.
+
+A record is proposed until it is in the log. The worker keeps each one until
+it applies it, and proposes it again when Raft refuses it or it has not
+applied within 15 s (`dretry=`). Records of one packet id go in
+order: each waits until the one before it has an index in the log, and one
+proposed again takes the later ones along.
+Applying one twice changes nothing. A worker holds 128 deliveries and 1024
+acknowledgements this way. When that fills, the oldest record that Raft has
+given an index makes way (`dunseen=`); it is lost only if a leader change
+discards its entry. With none, new deliveries wait until one is assigned,
+unless a partition has stopped committing: then they are sent unlogged and
+counted rather than stop every session for one partition.
 
 The bounds are explicit. The ledger holds 256 owed deliveries per worker
 with bodies up to 1920 bytes inline, and resends at most a session's
@@ -477,7 +493,10 @@ the cursor gate, 0 in every deployment — `keyed_only` (default 1:
 refuse any proposal that names no routing key; see
 [partitioning.md](partitioning.md#unkeyed-proposals)),
 `log_deliveries` (default 1: log outbound QoS 1/2 deliveries, see
-[Exact replay](#exact-replay)), `checkpoint_ms` (0 = no checkpoints to
+[Exact replay](#exact-replay)), `absent_after_ms` (default 300000: how long
+a node must be missing before the others end its sessions' connections, 0 =
+never; see
+[apply_path.md](apply_path.md#a-node-that-does-not-come-back)), `checkpoint_ms` (0 = no checkpoints to
 the standby; see [mqtt_anchor.md](mqtt_anchor.md#worker-loss)), and
 `fault_stop_on_ping` — test-only fault injection for the
 `worker_loss` gate, 0 in every deployment.

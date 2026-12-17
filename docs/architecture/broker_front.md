@@ -25,6 +25,12 @@ carries the publish front; each subscription is a session of its own. Both
 fronts answer with the conventions of the protocol clients they stand in
 for, so an application swaps one for the other by wiring alone.
 
+<p align="center">
+  <img src="../diagrams/broker-front.svg"
+       alt="Publish: the application's PUBLISH exchange becomes a QoS 1 PUBLISH to session_processor, and the PUBACK, sent once durable, becomes the 200. Subscribe: a GET on a topic filter becomes CONNECT and SUBSCRIBE, the SUBACK becomes HEAD 200, and each delivered message becomes one BODY, acknowledged once placed."
+       width="920">
+</p>
+
 The broker and both fronts ship as one published stack, `quantum_broker`
 ([packaging/stack/quantum_broker.yaml](../../packaging/stack/quantum_broker.yaml)), which an application
 includes and wires by its exports.
@@ -119,9 +125,11 @@ Refusals are a terminal HEAD marked `RAISED`, before any 200:
 
 Each BODY carries one whole message:
 
-```
-[topic_len u16 BE][topic][payload_len u32 BE][payload]
-```
+<p align="center">
+  <img src="../diagrams/message-body.svg"
+       alt="topic_len u16 big-endian, the topic, payload_len u32 big-endian, then the payload."
+       width="920">
+</p>
 
 The topic is the message's own (a wildcard filter matches many), laid out as
 an MQTT PUBLISH carries it. The payload is byte for byte what an MQTT

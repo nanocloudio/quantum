@@ -687,7 +687,16 @@ fn quiescent(s: &ModuleState, conn_id: u16) -> bool {
         return false;
     }
     match sessions::find_by_conn(&s.sessions, conn_id) {
-        Some(si) => coherent(s, si),
+        // Its delivery records still on their way to the log are this
+        // worker's to see there: an acknowledgement the importer logs must
+        // not pass the delivery it ends.
+        Some(si) => {
+            coherent(s, si)
+                && !s.records.pending(
+                    sessions::tenant(&s.sessions, si),
+                    sessions::stream_hash(&s.sessions, si),
+                )
+        }
         // No MQTT session (a CONNECT is still in the anchor's hold, the
         // client never sent one, or it speaks Kafka or AMQP): nothing
         // to carry once its deferred answers are out.

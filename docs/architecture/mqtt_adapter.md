@@ -80,6 +80,27 @@ own: there is no forwarding hop to duplicate. Every node applies the
 publish from the shared log and only the node holding the subscriber's
 session delivers it (see [partitioning.md](partitioning.md)).
 
+## Subscriptions
+
+A SUBSCRIBE is answered when its entry has committed and `topic_engine` has
+filed it. The SUBACK carries one reason code per filter: the granted QoS, or
+why the filter was refused. A filter `topic_engine` has no room for is
+refused with 0x97 (Quota exceeded) for MQTT 5 and 0x80 for earlier versions,
+and counted in `subscriptions_refused`. The packet's other filters stand.
+
+The MQTT 5 options are kept with the subscription, in the log and in
+snapshots:
+
+- **No Local**: the session's own publishes are not delivered to it. Setting
+  it on a shared subscription is a protocol error, which ends the connection.
+- **Retain As Published**: a live delivery keeps the RETAIN flag the
+  publisher set. Without it, only retained messages sent at SUBSCRIBE carry
+  RETAIN.
+- **Retain Handling**: retained messages are sent at every SUBSCRIBE (0),
+  only when the subscription is new (1), or never (2).
+
+Subscribing to a filter again replaces its options and its identifier.
+
 ## Shared subscriptions
 
 `$share/<group>/<topic-filter>` groups distribute each delivery to
@@ -136,8 +157,8 @@ held, and counts in `retained_refused`.
 | Feature | Status |
 |---|---|
 | Topic aliases | Implemented; the broker caps aliases at 16 per connection (`min(client topic_alias_maximum, 16)`, 0 for pre-5 clients). |
-| Subscription identifiers | Accepted and ignored: no delivery carries one. |
-| No Local, Retain As Published, Retain Handling | Accepted and ignored. |
+| Subscription identifiers | Implemented; kept with the subscription and carried on its deliveries, live, retained, offline and resent. A message matching several of a session's filters is delivered once per filter, each copy with that filter's identifier. |
+| No Local, Retain As Published, Retain Handling | Implemented; see [Subscriptions](#subscriptions). |
 | User properties | Decoded by `protocol`'s mqtt component and carried through the publish proposal (V2 body) to subscribers, order intact. |
 | Receive Maximum | Implemented; caps concurrent unacked QoS 1+ deliveries per subscriber. |
 | Session expiry interval | Implemented; drives the session-expiry sweep. |

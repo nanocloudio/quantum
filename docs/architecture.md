@@ -72,12 +72,11 @@ co-locates with `ops` on core 0. On systems with six or more cores
 each domain takes its own core. Co-location changes only whether an
 edge is intra-core or cross-core; it does not change wiring.
 
-```
-Core 0  ops + messaging     1ms cooperative / 250µs
-Core 1  consensus           poll-mode (consensus, durability)
-Core 2  network             poll-mode (ip, tls, peer_router)
-Core 3  apply + ingest      250µs / 500µs
-```
+<p align="center">
+  <img src="diagrams/core-layout.svg"
+       alt="Core 0 runs ops on a 1 ms tick and messaging on 250 microseconds. Core 1 runs consensus and durability, poll-mode. Core 2 runs ip, tls and peer_router, poll-mode. Core 3 runs apply on 250 microseconds and ingest on 500."
+       width="920">
+</p>
 
 ## Module reference
 
@@ -210,23 +209,11 @@ and channel parameters.
 
 Simplified topology:
 
-```
-ip ↔ tls → peer_router ──→ protocol { router → mqtt | kafka | amqp }
-                     │                              ↓
-   session_processor ←──────────────────── (codec proposals)
-     │  ↑ durability (ACK proofs, via flow's ack component)
-     │  ↑ admission (PID credits)
-     ↓
-   consensus (Raft, replication, quorum commit, ordered apply)
-     ⇅
-   durability (WAL, inline fsync, quorum proof, snapshots)
-     ↓
-   session_processor (apply loop)
-     ↓
-   topic_engine (match + deliver where the session lives)
-     ↓
-   messaging (dedup / offline / retained)
-```
+<p align="center">
+  <img src="diagrams/request-path.svg"
+       alt="A publish passes ip and tls, peer_router and protocol to session_processor, which proposes it to consensus. Consensus replicates it and durability fsyncs it. The committed entry returns to session_processor, which applies it with messaging and topic_engine and sends acknowledgements and deliveries back out."
+       width="920">
+</p>
 
 The MQTT QoS 1 publish hot path crosses five domain boundaries on a
 4-core Pi 5 (peer→ingest, apply→consensus, consensus→apply for
@@ -237,90 +224,15 @@ path share a core.
 
 ## Architecture diagram
 
-```mermaid
-graph TB
-    subgraph core2["Core 2 — Network (poll-mode)"]
-        ip["ip<br/><i>TCP/UDP stack</i>"]
-        tls["tls<br/><i>TLS termination</i>"]
-        peer_router["peer_router<br/><i>client/peer demux</i>"]
-    end
+<p align="center">
+  <img src="diagrams/module-graph.svg"
+       alt="The module graph by core: ip, tls and peer_router on core 2; protocol, topic_engine, session_processor, gateway, flow and admission on core 3; consensus and durability on core 1; governance, control_plane, messaging, operations and http on core 0. session_processor and consensus are the two hubs."
+       width="920">
+</p>
 
-    subgraph core1["Core 1 — Consensus (poll-mode)"]
-        consensus["consensus<br/><i>election, log FSM,<br/>replication, commit, apply</i>"]
-        durability["durability<br/><i>WAL + inline fsync,<br/>quorum proofs, snapshots</i>"]
-    end
-
-    subgraph core3["Core 3 — Apply + Ingest (250µs / 500µs)"]
-        protocol["protocol<br/><i>router · mqtt · kafka · amqp</i>"]
-        topic_engine["topic_engine<br/><i>subscribe + publish routing</i>"]
-        session_processor["session_processor<br/><i>session state machine</i>"]
-        flow["flow<br/><i>ack · backpressure · prefetch</i>"]
-        admission["admission<br/><i>proof cache,<br/>PID credits</i>"]
-        gateway["gateway<br/><i>credit-gated admission</i>"]
-    end
-
-    subgraph core0_msg["Core 0 — Ops + Messaging (1ms / 250µs)"]
-        control_plane["control_plane<br/><i>CP proofs, tenants,<br/>routing</i>"]
-        http["http (wave)<br/><i>diagnostic listener</i>"]
-        operations["operations<br/><i>admin, diagnostics</i>"]
-        governance["governance<br/><i>tenants · dr · audit</i>"]
-        messaging["messaging<br/><i>dedup · offline · retained</i>"]
-    end
-
-    %% Network path
-    ip -->|streams| tls
-    tls --> peer_router
-
-    %% peer_router → protocol (cross-core: network → ingest)
-    peer_router ==>|"client cleartext"| protocol
-    http ==>|"exchange request / response"| operations
-    consensus ==>|RPC out| peer_router
-    peer_router ==>|peer RPC| consensus
-
-    %% protocol → session processor
-    protocol -->|proposals| session_processor
-    session_processor -->|responses| protocol
-    protocol -->|"client frames"| peer_router
-
-    %% Session processor: the central hub
-    session_processor ==>|"proposals"| consensus
-    session_processor -->|publish| topic_engine
-    session_processor ==>|"dedup / offline / retained"| messaging
-    messaging ==>|"result / drain / read"| session_processor
-
-    %% Topic engine → delivery
-    topic_engine -->|deliver| session_processor
-
-    %% Persistence
-    consensus -->|"log append"| durability
-    durability -->|"quorum durable"| consensus
-
-    %% Commit → apply
-    consensus ==>|"committed entries"| session_processor
-
-    %% Durability proof → flow (ack)
-    durability ==>|proof| flow
-    flow -->|"ack / redeliver / credits"| session_processor
-    session_processor -->|"inflight register + lag"| flow
-
-    %% Flow control + backpressure
-    admission -->|credits| gateway
-    admission -->|credits| session_processor
-    gateway -->|rejects| flow
-    consensus ==>|lag signal| admission
-
-    %% Control plane
-    control_plane ==>|proof| admission
-    control_plane -->|tenant records| governance
-    governance ==>|disconnects| session_processor
-    admission ==>|"cp state"| consensus
-
-    %% Readiness
-    consensus -.->|partition state| operations
-```
-
-Legend: `-->` intra-domain edge, `==>` cross-core edge, `-.->`
-status (never on the hot path). Metrics take no edge: every module
+An edge inside a frame stays on one core; an edge between frames crosses
+cores. Labels in monospace are port names. The drawing leaves out the
+audit, snapshot and cold-read edges. Metrics take no edge: every module
 writes its own to the kernel's telemetry ring.
 
 ## Durability model
@@ -331,27 +243,22 @@ Every observable effect stems from a WAL entry or a snapshot
 in [architecture/messaging_model.md](architecture/messaging_model.md);
 the cascade that enforces them:
 
-```
-session_processor.proposals
-  →[cross-core]→ consensus.proposals (batched)
-  → consensus.log_append → durability.entries
-        (inline fsync — per-entry, or a group window)
-  → durability.quorum_durable (quorum proof)
-  ├─→[cross-core]→ flow (ack) → session_processor (inline ACK emission)
-  └─→ consensus.durable (quorum commit, then ordered and deduplicated
-         apply)
-      →[cross-core]→ consensus.committed_entries
-      → session_processor (apply committed entries)
-```
+<p align="center">
+  <img src="diagrams/durability-cascade.svg"
+       alt="session_processor proposes to consensus, which appends to durability. Durability fsyncs the entry and reports the quorum durable. Consensus commits, then sends the committed entry to session_processor and the durable horizon to flow, which releases the acknowledgement to the client."
+       width="920">
+</p>
 
-The path forks at `durability.quorum_durable`: durability proofs
-reach `flow`'s ack component for ACK emission, and committed entries
-reach `session_processor` once `consensus` has ordered and
-deduplicated them. This is safe because ACK emission is idempotent
-and an operation is complete only once its entry is both durably
-acknowledged and applied. The apply half — how committed entries
-drive every durable mutation so followers and replay converge — is
-specified in [architecture/apply_path.md](architecture/apply_path.md).
+`durability` fsyncs inline, per entry or once per group window, and
+its `quorum_durable` proof goes only to `consensus`. The path forks
+there, at the commit: `consensus.durable_horizon` reaches `flow`'s ack
+component for ACK emission, and `consensus.committed_entries` reaches
+`session_processor` ordered and deduplicated. This is safe because ACK
+emission is idempotent and an operation is complete only once its
+entry is both durably acknowledged and applied. The apply half — how
+committed entries drive every durable mutation so followers and replay
+converge — is specified in
+[architecture/apply_path.md](architecture/apply_path.md).
 
 ## QoS mapping across protocols
 

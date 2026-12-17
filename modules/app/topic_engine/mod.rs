@@ -89,9 +89,12 @@ struct Subscription {
     pattern_len: u16,
     /// Bytes of `$share/<group>/` at its front.
     strip: u16,
-    qos: u8,
+    /// Its Subscription Identifier; 0 for none.
+    sub_id: u32,
     shared_group_id: u64, // 0 = not shared
     remote_prg: u16,      // 0 = local, >0 = cross-PRG
+    /// Its MQTT 5 options byte (`wire::SUB_*`), QoS included.
+    options: u8,
     /// Which session worker on this node delivers to the slot: 0 on
     /// `deliver_out`, 1 on `deliver_out2`. Set from the subscribe
     /// record's worker byte and re-pointed by `MSG_TOPIC_MOVE` when
@@ -121,7 +124,8 @@ impl Subscription {
             pattern: [0; MAX_TOPIC],
             pattern_len: 0,
             strip: 0,
-            qos: 0,
+            options: 0,
+            sub_id: 0,
             shared_group_id: 0,
             remote_prg: 0,
             worker: 0,
@@ -209,6 +213,11 @@ struct ModuleState {
     /// the next slot to look at.
     export_part: u8,
     export_next: usize,
+    /// A `MSG_TOPIC_SUBSCRIBED` the deliver edge refused: the bytes of it in
+    /// `buf`, written before anything more is read. 0 = none.
+    answer_owed: usize,
+    /// Filters refused because every subscription slot is taken.
+    subs_refused: u32,
     /// Fan-outs a full deliver edge stopped (each counted once).
     fanouts_held: u32,
     shared_deliveries: u32,
@@ -268,9 +277,9 @@ enum Delivered {
     Full,
 }
 
-// `Subscription` is 280 B, so the 16384 slots are ~4.4 MiB; the index
+// `Subscription` is 296 B, so the 16384 slots are ~4.6 MiB; the index
 // (three u16 arrays over the slots plus 32768 exact heads) adds ~160 KiB
-// and the two channel buffers 16 KiB, ~4.7 MiB in all. The kernel
+// and the two channel buffers 16 KiB, ~4.8 MiB in all. The kernel
 // allocates this whole struct per instance, so the bound here is what a
 // graph must budget.
 const _: () = assert!(core::mem::size_of::<ModuleState>() < 5 * 1024 * 1024);
@@ -508,47 +517,60 @@ fn add_shared_member(
     }
 }
 
-/// `MSG_TOPIC_SUBSCRIBE`, its body in `s.buf[..plen]`. A filter the session
-/// is already subscribed to is the same subscription with a new QoS (MQTT
+/// `MSG_TOPIC_SUBSCRIBE`, its body in `s.buf[..plen]`: file each filter and
+/// write what came of it over its code. `true` when the worker asked to be
+/// told.
+fn subscribe(s: &mut ModuleState, plen: usize) -> bool {
+    let Some(hdr) = s.buf[..plen].first_chunk::<{ wire::TOPIC_SUBSCRIBE_HDR }>() else {
+        return false;
+    };
+    let hdr = *hdr;
+    let le32 = |at: usize| u32::from_le_bytes([hdr[at], hdr[at + 1], hdr[at + 2], hdr[at + 3]]);
+    let mut who = Subscription::zero();
+    who.tenant = le32(0);
+    who.session_slot = le32(4);
+    who.stream_hash = u64::from(le32(8)) | u64::from(le32(12)) << 32;
+    who.worker = hdr[wire::TOPIC_SUBSCRIBE_WORKER];
+    who.part = hdr[wire::TOPIC_SUBSCRIBE_FROM];
+    who.active = 1;
+    let mut at = wire::TOPIC_SUBSCRIBE_HDR;
+    while let Some(h) = s.buf[at..plen].first_chunk::<{ wire::TOPIC_FILTER_HDR }>() {
+        let h = *h;
+        let from = at + wire::TOPIC_FILTER_HDR;
+        let to = from + usize::from(u16::from_le_bytes([h[6], h[7]]));
+        if to > plen {
+            break;
+        }
+        if h[0] == 0 {
+            let mut sub = who;
+            sub.options = h[1];
+            sub.sub_id = u32::from_le_bytes([h[2], h[3], h[4], h[5]]);
+            s.buf[at] = if to - from > MAX_TOPIC {
+                wire::MQTT_REASON_BAD_FILTER
+            } else {
+                for (d, b) in sub.pattern.iter_mut().zip(&s.buf[from..to]) {
+                    *d = *b;
+                }
+                sub.pattern_len = (to - from) as u16;
+                file_subscription(s, sub)
+            };
+        }
+        at = to;
+    }
+    hdr[wire::TOPIC_SUBSCRIBE_ANSWER] != 0
+}
+
+/// File `sub`, whole but for what its filter decides. A filter the session
+/// is already subscribed to is the same subscription with new options (MQTT
 /// 3.1.1 §3.8.4, 5.0 §3.8.4), so a client that subscribes again, and an
 /// image that names a subscription this node already holds, leave one.
-fn subscribe(s: &mut ModuleState, plen: usize) {
-    if plen < 12 {
-        return;
-    }
-    let tenant = u32::from_le_bytes([s.buf[0], s.buf[1], s.buf[2], s.buf[3]]);
-    let session = u32::from_le_bytes([s.buf[4], s.buf[5], s.buf[6], s.buf[7]]);
-    let qos = s.buf[8];
-    // The worker that holds the subscriber's session.
-    let worker = s.buf[9];
-    let pat_len = u16::from_le_bytes([s.buf[10], s.buf[11]]) as usize;
-    if 12 + pat_len > plen || pat_len > MAX_TOPIC {
-        return;
-    }
-    let mut sub = Subscription::zero();
-    for (d, b) in sub.pattern.iter_mut().zip(&s.buf[12..12 + pat_len]) {
-        *d = *b;
-    }
-    // After the filter: the stream hash, then the partition. One without
-    // them names no remote subscriber and no partition rather than a wrong
-    // one.
-    let mut hash = [0u8; 8];
-    let tail = &s.buf[12 + pat_len..plen];
-    if let Some(h) = tail.first_chunk::<8>() {
-        hash = *h;
-    }
-    sub.part = tail.get(8).copied().unwrap_or(0);
+/// Returns what the worker is told: `SUB_CODE_*`, or why it was refused.
+fn file_subscription(s: &mut ModuleState, mut sub: Subscription) -> u8 {
+    let (tenant, session) = (sub.tenant, sub.session_slot);
     // Check for MQTT 5 shared subscription prefix
-    let (group_id, strip) = parse_shared_prefix(&sub.pattern[..pat_len]);
-    sub.tenant = tenant;
-    sub.session_slot = session;
-    sub.stream_hash = u64::from_le_bytes(hash);
-    sub.pattern_len = pat_len as u16;
+    let (group_id, strip) = parse_shared_prefix(&sub.pattern[..usize::from(sub.pattern_len)]);
     sub.strip = strip as u16;
-    sub.qos = qos;
     sub.shared_group_id = group_id;
-    sub.worker = worker;
-    sub.active = 1;
     // Subscription ownership. An exact-topic subscription belongs to the
     // PRG that owns that topic's shard, so a publish reaching that PRG can
     // find its subscribers without a broadcast.
@@ -576,18 +598,47 @@ fn subscribe(s: &mut ModuleState, plen: usize) {
         {
             // On the same chain still: only what it says changes.
             s.subs[i] = sub;
-            return;
+            return wire::SUB_CODE_HELD;
         }
         cur = s.next[i];
     }
     let Some(i) = index_alloc(s) else {
-        return;
+        s.subs_refused = s.subs_refused.wrapping_add(1);
+        return wire::MQTT_REASON_QUOTA;
     };
     s.subs[i] = sub;
     s.subs_count = s.subs_count.wrapping_add(1);
     index_link(s, i);
     if group_id != 0 {
         add_shared_member(&mut s.shared, tenant, group_id, session);
+    }
+    wire::SUB_CODE_NEW
+}
+
+/// Write the `MSG_TOPIC_SUBSCRIBED` in `s.buf[..s.answer_owed]` to the worker
+/// that asked; `false` while its edge has no room.
+///
+/// # Safety
+///
+/// Caller must supply a valid `&SyscallTable` per the module ABI.
+unsafe fn answer_subscribe(s: &mut ModuleState, sys: &SyscallTable) -> bool {
+    let chan = worker_port(s, s.buf[wire::TOPIC_SUBSCRIBE_WORKER]);
+    let body = &s.buf[..s.answer_owed];
+    if chan >= 0 && wire::channel_write_msg(sys, chan, wire::MSG_TOPIC_SUBSCRIBED, body) <= 0 {
+        return false;
+    }
+    s.answer_owed = 0;
+    true
+}
+
+/// The port session worker `worker` reads. A second worker's port that is
+/// not wired falls back to the first, which is the one-worker graph's
+/// behaviour exactly.
+fn worker_port(s: &ModuleState, worker: u8) -> i32 {
+    if worker != 0 && s.out_deliver2 >= 0 {
+        s.out_deliver2
+    } else {
+        s.out_deliver
     }
 }
 
@@ -629,16 +680,22 @@ unsafe fn export(s: &mut ModuleState, sys: &SyscallTable) -> bool {
         s.export_part = 0;
         return true;
     }
-    let mut rec = [0u8; 1 + 4 + 8 + 1 + MAX_TOPIC];
+    let mut rec = [0u8; 1 + 4 + 8 + 1 + 4 + MAX_TOPIC];
     while s.export_next < MAX_SUBS {
         let sub = &s.subs[s.export_next];
         if sub.active == 1 && sub.part == s.export_part {
             rec[0] = image::IMG_SUBSCRIPTION;
             rec[1..5].copy_from_slice(&sub.tenant.to_le_bytes());
             rec[5..13].copy_from_slice(&sub.stream_hash.to_le_bytes());
-            rec[13] = sub.qos;
-            rec[14..].copy_from_slice(&sub.pattern);
-            let n = 14 + usize::from(sub.pattern_len);
+            rec[13] = sub.options;
+            let mut n = 14;
+            if sub.sub_id != 0 {
+                rec[13] |= wire::SUB_HAS_ID;
+                rec[14..18].copy_from_slice(&sub.sub_id.to_le_bytes());
+                n = 18;
+            }
+            rec[n..n + MAX_TOPIC].copy_from_slice(&sub.pattern);
+            n += usize::from(sub.pattern_len);
             if wire::channel_write_msg(sys, s.out_deliver, wire::MSG_SNAP_RECORD, &rec[..n]) <= 0 {
                 return false;
             }
@@ -736,7 +793,7 @@ fn is_wildcard(pattern: &[u8]) -> bool {
 /// Deliver one publish to the matched subscription in slot `i`.
 ///
 /// The publish is the `MSG_TOPIC_PUBLISH` body in `s.buf[..plen]`,
-/// with its topic at `s.buf[8..8 + topic_len]`. Shared-group election
+/// its topic behind the header. Shared-group election
 /// runs first: at most one member per group receives a given publish,
 /// tracked in `shared_delivered` across every match of that publish, and
 /// marked only once the chosen member's delivery is written.
@@ -805,37 +862,59 @@ unsafe fn deliver_match(
     //
     // A wildcard subscription still records `local_prg` and a local
     // session, so it is unaffected.
-    if s.subs[i].session_slot == SESSION_SLOT_REMOTE {
+    let sub = &s.subs[i];
+    let (slot, options, sub_id) = (sub.session_slot, sub.options, sub.sub_id);
+    if slot == SESSION_SLOT_REMOTE {
+        return Delivered::Done;
+    }
+    // No Local (MQTT 5 §3.8.3.1): not what its own client published.
+    if options & wire::SUB_NO_LOCAL != 0
+        && sub.stream_hash != 0
+        && s.buf[8..wire::TOPIC_PUBLISH_HDR] == sub.stream_hash.to_le_bytes()
+    {
         return Delivered::Done;
     }
     // Envelope to session_processor:
     //   [session_slot:u32][sub_qos:u8][from:u8][_pad:u8;2]
-    //   [tenant:u32][topic_len:u16][topic][payload]
-    // sub_qos = min(pub_qos, granted_sub_qos) per MQTT 3.1.1 §3.8.4.
-    // The pub_qos and partition bytes of the incoming MSG_TOPIC_PUBLISH
-    // envelope move into the delivery's own header.
-    let effective_qos = pub_qos.min(s.subs[i].qos);
-    // Strip 2 bytes (pub_qos + partition) from the input.
-    let downstream_payload_len = plen - 2;
-    let total = 8 + downstream_payload_len;
+    //   [tenant:u32][topic_len:u16][topic][user_props][payload]
+    // sub_qos = min(pub_qos, granted_sub_qos) per MQTT 3.1.1 §3.8.4, with
+    // DELIVERY_RETAIN beside it when the subscription asked for RETAIN as
+    // published and it was. A Subscription Identifier goes at the head of
+    // the user properties.
+    let topic_len = usize::from(u16::from_le_bytes([s.buf[6], s.buf[7]]));
+    let props_at = wire::TOPIC_PUBLISH_HDR + topic_len;
+    if props_at >= plen {
+        return Delivered::Done;
+    }
+    let id_len = if sub_id != 0 { 4 } else { 0 };
+    let total = 14 + (plen - wire::TOPIC_PUBLISH_HDR) + id_len;
     if total > s.out_buf.len() {
         return Delivered::Done;
     }
-    s.out_buf[0..4].copy_from_slice(&s.subs[i].session_slot.to_le_bytes());
-    s.out_buf[4] = effective_qos;
+    let as_published =
+        options & wire::SUB_RETAIN_AS_PUBLISHED != 0 && s.buf[4] & wire::TOPIC_PUBLISH_RETAIN != 0;
+    s.out_buf[0..4].copy_from_slice(&slot.to_le_bytes());
+    s.out_buf[4] = pub_qos.min(options & wire::SUB_QOS)
+        | if as_published {
+            wire::DELIVERY_RETAIN
+        } else {
+            0
+        };
     // The partition that carried the publish, as it came.
     s.out_buf[wire::DELIVERY_FROM] = s.buf[5];
     s.out_buf[6..8].fill(0);
     s.out_buf[8..12].copy_from_slice(&s.buf[0..4]);
-    s.out_buf[12..total].copy_from_slice(&s.buf[6..plen]);
-    // The port is the subscriber's worker's; a second worker's port that
-    // is not wired falls back to the first, which is the one-worker
-    // graph's behaviour exactly.
-    let out_chan = if s.subs[i].worker != 0 && s.out_deliver2 >= 0 {
-        s.out_deliver2
-    } else {
-        s.out_deliver
-    };
+    s.out_buf[12..14].copy_from_slice(&s.buf[6..8]);
+    s.out_buf[14..14 + topic_len].copy_from_slice(&s.buf[wire::TOPIC_PUBLISH_HDR..props_at]);
+    let mut at = 14 + topic_len;
+    s.out_buf[at] = s.buf[props_at];
+    if sub_id != 0 {
+        s.out_buf[at] |= wire::PROPS_SUB_ID;
+        s.out_buf[at + 1..at + 5].copy_from_slice(&sub_id.to_le_bytes());
+    }
+    at += 1 + id_len;
+    s.out_buf[at..total].copy_from_slice(&s.buf[props_at + 1..plen]);
+    let out_chan = worker_port(s, s.subs[i].worker);
     if out_chan < 0 {
         return Delivered::Done;
     }
@@ -866,7 +945,8 @@ unsafe fn deliver_match(
 /// Caller must supply a valid `&SyscallTable` per the module ABI.
 unsafe fn fan_out(s: &mut ModuleState, sys: &SyscallTable) -> bool {
     let mut f = s.fanout;
-    let topic_len = u16::from_le_bytes([s.buf[6], s.buf[7]]) as usize;
+    let topic_at = wire::TOPIC_PUBLISH_HDR;
+    let topic_end = topic_at + u16::from_le_bytes([s.buf[6], s.buf[7]]) as usize;
     loop {
         if f.cur == 0 {
             if f.wild {
@@ -882,11 +962,11 @@ unsafe fn fan_out(s: &mut ModuleState, sys: &SyscallTable) -> bool {
         let sub = &s.subs[i];
         let matches = sub.tenant == f.tenant
             && if f.wild {
-                wire::mqtt_topic_match(sub.filter(), &s.buf[8..8 + topic_len])
+                wire::mqtt_topic_match(sub.filter(), &s.buf[topic_at..topic_end])
             } else {
                 // An exact pattern matches by byte equality and nothing
                 // else; the bucket hash is only a hint.
-                sub.filter() == &s.buf[8..8 + topic_len]
+                sub.filter() == &s.buf[topic_at..topic_end]
             };
         if matches
             && deliver_match(
@@ -953,6 +1033,8 @@ pub unsafe extern "C" fn module_new(
         s.fanouts_held = 0;
         s.export_part = 0;
         s.export_next = 0;
+        s.answer_owed = 0;
+        s.subs_refused = 0;
         for i in 0..MAX_SUBS {
             s.subs[i] = Subscription::zero();
         }
@@ -969,7 +1051,7 @@ pub unsafe extern "C" fn module_new(
 /// only while a shard is mid-transfer; `routing_stale` rising steadily means
 /// the control plane is republishing an epoch it already sent. The manifest lists
 /// these names, in this order.
-fn samples(s: &ModuleState) -> [ring_metrics::Sample; 6] {
+fn samples(s: &ModuleState) -> [ring_metrics::Sample; 7] {
     [
         ring_metrics::gauge("subscriptions", i64::from(s.subs_count)),
         ring_metrics::counter("publishes_routed", i64::from(s.publishes)),
@@ -977,6 +1059,7 @@ fn samples(s: &ModuleState) -> [ring_metrics::Sample; 6] {
         ring_metrics::counter("shared_deliveries", i64::from(s.shared_deliveries)),
         ring_metrics::counter("routing_fenced", i64::from(s.routing_fenced)),
         ring_metrics::counter("routing_stale", i64::from(s.routing_stale)),
+        ring_metrics::counter("subscriptions_refused", i64::from(s.subs_refused)),
     ]
 }
 
@@ -1006,9 +1089,11 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // is read only once it has gone, so publishes reach each
         // subscriber in order and the index it walks stays as it was. So
         // with an export: what it sends is the index as its mark found it.
+        // A SUBSCRIBE's answer waits in the same way.
         if s.in_op >= 0
             && (!s.fanout.owed || fan_out(s, sys))
             && (s.export_part == 0 || export(s, sys))
+            && (s.answer_owed == 0 || answer_subscribe(s, sys))
         {
             for _ in 0..16 {
                 let poll = (sys.channel_poll)(s.in_op, 0x01);
@@ -1026,7 +1111,12 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
                 if mt == wire::MSG_TOPIC_SUBSCRIBE {
                     dev_log(sys, 3, b"[topic] SUB".as_ptr(), 11);
-                    subscribe(s, plen as usize);
+                    if subscribe(s, usize::from(plen)) {
+                        s.answer_owed = usize::from(plen);
+                        if !answer_subscribe(s, sys) {
+                            break;
+                        }
+                    }
                 } else if mt == wire::MSG_TOPIC_UNSUBSCRIBE {
                     if plen < 10 {
                         continue;
@@ -1066,18 +1156,19 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     }
                 } else if mt == wire::MSG_TOPIC_PUBLISH {
                     dev_log(sys, 3, b"[topic] PUB".as_ptr(), 11);
-                    // ── PUBLISH [tenant:u32][pub_qos:u8][from:u8][topic_len:u16][topic][payload] ──
-                    if plen < 8 {
+                    if usize::from(plen) < wire::TOPIC_PUBLISH_HDR {
                         continue;
                     }
                     let plen = plen as usize;
                     let tenant = u32::from_le_bytes([s.buf[0], s.buf[1], s.buf[2], s.buf[3]]);
                     let pub_qos = s.buf[4] & 0x03;
                     let topic_len = u16::from_le_bytes([s.buf[6], s.buf[7]]) as usize;
-                    if 8 + topic_len > plen {
+                    let topic_at = wire::TOPIC_PUBLISH_HDR;
+                    let topic_end = topic_at + topic_len;
+                    if topic_end > plen {
                         continue;
                     }
-                    let topic_hash = wire::fnv1a_64(&s.buf[8..8 + topic_len]);
+                    let topic_hash = wire::fnv1a_64(&s.buf[topic_at..topic_end]);
                     s.publishes = s.publishes.wrapping_add(1);
                     s.last_emit_index = s.last_emit_index.wrapping_add(1);
 
@@ -1088,7 +1179,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     // fenced shard must not be delivered locally either,
                     // or the fence holds only on the forward half and
                     // ownership splits anyway.
-                    let egress_prg = topic_to_prg(&s.view, tenant, &s.buf[8..8 + topic_len]);
+                    let egress_prg = topic_to_prg(&s.view, tenant, &s.buf[topic_at..topic_end]);
                     // A locally-originated publish states no epoch, so
                     // the sender-epoch arms never fire here; they carry
                     // the decision once forwarded frames arrive with the

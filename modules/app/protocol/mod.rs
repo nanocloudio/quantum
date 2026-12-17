@@ -296,6 +296,10 @@ struct ModuleState {
     /// The held response is a coordinator answer (`MSG_COORD_RESPONSE`):
     /// relayed, but counted in no delivery cursor.
     resp_held_coord: bool,
+    /// A closed connection whose session has not been told: the proposal
+    /// edge had no room (`tell_closed`).
+    #[cfg(any(feature = "kafka", feature = "amqp"))]
+    owed_close: Option<wire::ConnId>,
     resp_held: [u8; router::READ_BUF],
     /// Per-second accounting for the `[proto] hb` line: raw records
     /// taken off `raw_in` and responses taken off `responses_in` since
@@ -350,6 +354,25 @@ unsafe fn dispatch_response(s: &mut ModuleState, sys: &SyscallTable, n: usize) -
 fluxor_rt::module_facts! {
     state: ModuleState,
     records: [out 1 FRAMES_OUT_MAX_RECORD = abi::CHANNEL_BUFFER_SIZE],
+}
+
+/// Connection `conn`, which spoke Kafka or AMQP, closed: tell the session
+/// module, which drops the group memberships and consumers it keeps by
+/// connection id. An anchor that binds connections to workers has told them
+/// already (`anchor::conn_closed`). `false` when the proposal edge had no
+/// room: it is owed, and no raw record is taken until it is told, since the
+/// next client on this id must not inherit what the last one left.
+///
+/// # Safety
+/// `sys` must point at a live kernel syscall table.
+#[cfg(any(feature = "kafka", feature = "amqp"))]
+unsafe fn tell_closed(s: &mut ModuleState, sys: &SyscallTable, conn: wire::ConnId) -> bool {
+    let edge = s.anchor.prop_out[0];
+    let told = anchor::enabled(&s.anchor)
+        || edge < 0
+        || wire::channel_write_msg(sys, edge, wire::MSG_CONN_CLOSED, &conn.to_le_bytes()) > 0;
+    s.owed_close = if told { None } else { Some(conn) };
+    told
 }
 
 /// Adopt the advertised addresses into the tables the Kafka codec
@@ -463,6 +486,10 @@ pub unsafe extern "C" fn module_new(
         s.anchor.dir_out = dev_channel_port(sys, 1, 5);
         s.resp_held_w = 0;
         s.resp_held_coord = false;
+        #[cfg(any(feature = "kafka", feature = "amqp"))]
+        {
+            s.owed_close = None;
+        }
         let anchor_ptr: *mut anchor::Anchor = &mut s.anchor;
 
         #[cfg(feature = "mqtt")]
@@ -541,6 +568,10 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             // (`kafka::step`): none is taken while it is held.
             #[cfg(feature = "kafka")]
             let rx_open = kafka::step(&mut s.kafka, sys) && rx_open;
+            // A close the session has still to be told goes ahead of
+            // whatever comes next on that connection id.
+            #[cfg(any(feature = "kafka", feature = "amqp"))]
+            let rx_open = s.owed_close.is_none_or(|conn| tell_closed(s, sys, conn)) && rx_open;
             // A hold at its high-water mark stops the read: not reading
             // is the backpressure (anchor::read_paused).
             let rx_open = rx_open && !anchor::read_paused(&mut s.anchor);
@@ -575,9 +606,17 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         if kafka::on_frame(&mut s.kafka, sys, mtype, &s.buf[..n]) {
                             break;
                         }
+                        if mtype == wire::MSG_CONN_CLOSED && !tell_closed(s, sys, conn_id) {
+                            break;
+                        }
                     }
                     #[cfg(feature = "amqp")]
-                    PROTO_AMQP => amqp::on_frame(&mut s.amqp, sys, mtype, &s.buf[..n]),
+                    PROTO_AMQP => {
+                        amqp::on_frame(&mut s.amqp, sys, mtype, &s.buf[..n]);
+                        if mtype == wire::MSG_CONN_CLOSED && !tell_closed(s, sys, conn_id) {
+                            break;
+                        }
+                    }
                     // Nothing to route (an empty record).
                     router::PROTO_UNKNOWN => {}
                     // It speaks nothing this variant carries. A close the
@@ -604,7 +643,8 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // payload[2]. Both workers' buses are drained before their
         // control channels (session_continuity.md, "Delivery cursors":
         // what a worker emitted before DRAINED must be counted before
-        // its export is read).
+        // its export is read). A response held for room does not stop the
+        // control channels: only an EXPORT_BEGIN waits for it.
         {
             // The held response goes first, and nothing else is drained
             // until its edge takes it.
@@ -685,7 +725,8 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // ── 3b: SessionCtrlV1 from each worker, then the anchor's own
         // step (handshake, deadlines, hold release, swap trigger).
         for w in 0..2 {
-            worked += anchor::handle_ctrl(&mut s.anchor, sys, w, now);
+            let held = (s.resp_held_len != 0).then(|| (usize::from(s.resp_held_w), &[][..]));
+            worked += anchor::handle_ctrl(&mut s.anchor, sys, w, held, now);
         }
         worked += anchor::handle_dir(&mut s.anchor, sys);
         anchor::step(&mut s.anchor, sys, now);

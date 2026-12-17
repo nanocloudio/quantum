@@ -115,8 +115,8 @@ node.
 > committed offsets per node and is rebuilt by the clients when they
 > rejoin after a failover; there is no broker-side heartbeat or session
 > expiry. Committed offsets themselves are durable — each commit emits
-> an untagged `QOP_KAFKA_OFFSET` through Raft — but the OffsetCommit
-> response is not gated on the durability proof.
+> a tagged `QOP_KAFKA_OFFSET` through Raft — and the OffsetCommit
+> response waits for the durability proof.
 
 ## Produce semantics
 
@@ -187,9 +187,9 @@ with the connection's worker — every worker applies the whole log
 The codec's sequencer writes the connection's answers in request order
 whichever worker gives them. Offset commits
 are WAL entries — they survive node failure exactly like session
-records. The OffsetCommitResponse is not gated on durability: a lost
-commit re-consumes from the previous offset, which the
-at-least-once contract already admits.
+records. The OffsetCommitResponse is sent once every offset in it is
+quorum durable; one that Raft refuses or does not commit in time is
+answered `REQUEST_TIMED_OUT`, and the client commits again.
 
 ## Retention and catch-up
 

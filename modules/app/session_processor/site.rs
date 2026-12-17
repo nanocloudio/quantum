@@ -85,6 +85,7 @@ fn build(s: &mut ModuleState, sid: &[u8; 16], source_site: u32, export_seq: u64)
         let mut sub = SiteSub::zero();
         sub.qos = e.qos;
         sub.options = e.options;
+        sub.sub_id = e.sub_id;
         sub.len = e.len;
         sub.filter = e.filter;
         r.subs[n] = sub;

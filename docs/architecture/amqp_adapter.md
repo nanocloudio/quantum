@@ -22,15 +22,17 @@ closed. Common entities and invariants live in
 
 ## Addressing and routing
 
-Queues and exchanges are tenant-scoped. Link endpoints hash to PRGs
-by:
+Queues are tenant-scoped. A queue is its own routing key, so it has its
+own shard and lives on one PRG:
 
 ```
-prg = hash64(tenant_id, address) % tenant_prg_count
+shard = hash64(RKEY_AMQP_QUEUE, tenant_id, queue) % VIRTUAL_SHARDS
+prg   = shard_map[shard]  ?:  jump_consistent_hash(shard, prg_count)
 ```
 
-where `address` is the queue name (for direct consumption) or the
-exchange+routing-key (for publication).
+`queue` is the queue name for consumption and the routing key for
+publication; [partitioning.md](partitioning.md#sharding) explains the two
+mappings.
 
 ### Exchange types
 

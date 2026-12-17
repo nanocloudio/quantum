@@ -330,6 +330,16 @@ pub fn reset(s: &mut Correlate) {
 
 // ── Correlations ────────────────────────────────────────────────────
 
+/// A correlation id of this worker's that nothing here waits on: its caller
+/// keeps its own account of the proposal, or needs no answer.
+pub fn issue(s: &mut Correlate) -> u64 {
+    s.next_correlation_id = s.next_correlation_id.wrapping_add(1) & CID_COUNTER_MASK;
+    if s.next_correlation_id == 0 {
+        s.next_correlation_id = 1;
+    }
+    s.namespace | s.next_correlation_id
+}
+
 /// Bind a new correlation and return its id, or None when there is no
 /// capacity (the caller must then refuse the operation rather than
 /// propose something it can never match back).
@@ -352,11 +362,7 @@ pub fn allocate(
     }
     for i in 0..MAX_PENDING_CORRELATIONS {
         if s.pending[i].active == 0 {
-            s.next_correlation_id = s.next_correlation_id.wrapping_add(1) & CID_COUNTER_MASK;
-            if s.next_correlation_id == 0 {
-                s.next_correlation_id = 1;
-            }
-            let cid = s.namespace | s.next_correlation_id;
+            let cid = issue(s);
             s.pending[i] = PendingCorrelation {
                 correlation_id: cid,
                 session_slot,

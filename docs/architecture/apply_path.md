@@ -34,13 +34,11 @@ apply-pipeline contract to a single consumer.
 
 Every proposal that mutates Quantum state is encoded as:
 
-```
-[version:u8]
-[op:u8]
-[tenant:u32 LE]
-[session_slot:u32 LE]
-[op-specific body]
-```
+<p align="center">
+  <img src="../diagrams/proposal-format.svg"
+       alt="version u8 at byte 0, op u8 at 1, tenant u32 at 2, session_slot u32 at 6, then the op-specific body at 10. Little-endian."
+       width="920">
+</p>
 
 The leading `version` byte is fixed from day one: once entries are
 logged in a given format, replay must understand them for the life of
@@ -62,13 +60,18 @@ there are authoritative for body shape.
 | 0x01 | `QOP_CONNECT` | `[clean_start:u8][keep_alive_s:u16 BE][stream_hash:u64 LE][cid_len:u16 BE][cid][protocol:u8][will_flag:u8]` then, when `will_flag == 1`, the Will section `[will_qos:u8][will_retain:u8][will_delay_s:u32 LE][will_topic_len:u16 BE][will_topic][will_payload_len:u16 BE][will_payload]`; the trailer is `[session_expiry_s:u32 LE][receive_maximum:u16 LE][correlation:u64 LE][origin:u8]`, `origin` being the replica the client is connected to |
 | 0x02 | `QOP_DISCONNECT` | `[reason:u8][stream_hash:u64 LE][connect_index:u64 LE][has_expiry:u8][session_expiry_s:u32 LE]` |
 | 0x03 | `QOP_PUBLISH` | V1: `[pub_qos:u8][packet_id:u16 BE][stream_hash:u64 LE][session_generation:u32 LE][retain:u8][topic_len:u16 BE][topic][payload]`. V2 inserts `[user_props_count:u8][{key_len:u16 BE, key, val_len:u16 BE, val}…]` between `topic` and `payload` |
-| 0x04 | `QOP_SUBSCRIBE` | V2: `[stream_hash:u64 LE][correlation:u64 LE]` then per filter `[qos:u8][len:u16 BE][filter]`, a `qos` of 0x80 or more being the reason that filter was refused for. V1, one filter: `[req_qos:u8][stream_hash:u64 LE][topic_len:u16 BE][topic]` |
+| 0x04 | `QOP_SUBSCRIBE` | V2: `[stream_hash:u64 LE][correlation:u64 LE]` then per filter `[options:u8][sub_id:u32 LE][len:u16 BE][filter]`. `options` is the MQTT 5 Subscription Options byte; `sub_id` is there only when its bit 6 is set; a value of 0x80 or more is the reason that filter was refused for. V1, one filter: `[req_qos:u8][stream_hash:u64 LE][topic_len:u16 BE][topic]` |
 | 0x05 | `QOP_UNSUBSCRIBE` | V2: as `QOP_SUBSCRIBE`. V1, one filter: `[stream_hash:u64 LE][topic_len:u16 BE][topic]` |
 | 0x06 | `QOP_PUBREL` | `[packet_id:u16 BE][stream_hash:u64 LE][session_generation:u32 LE]`. The generation is a trailing field, so an entry logged without one replays against the session's current generation |
 | 0x07 | `QOP_RETAINED_CLEAR` | `[topic_len:u16 BE][topic]` |
 | 0x08 | `QOP_KAFKA_PRODUCE` | `[origin:u8][origin_worker:u8][partition:u16 LE][topic_len:u16 LE][topic][records — the verbatim Kafka record batch]`; tagged when `acks != 0`, untagged for `acks == 0`. `origin` is the replica id and `origin_worker` the session worker that accepted the produce, so only that worker of that node stamps the offset back onto a waiting client — every worker applies the entry |
 | 0x09 | `QOP_AMQP_PUBLISH` | `[rk_len:u16 LE][routing_key][payload]`; tagged when the channel is in confirm mode |
 | 0x0A | `QOP_KAFKA_OFFSET` | `[group_len:u16 LE][group][topic_len:u16 LE][topic][partition:u16 LE][offset:i64 LE]` |
+| 0x0B | `QOP_KAFKA_GROUP_GEN` | `[group_len:u16 LE][group][generation:i32 LE]`; applied as a maximum |
+| 0x0C | `QOP_KAFKA_GROUP_MEMBER` | `[group_len:u16 LE][group][member_len:u8][member_id][assign_len:u16 LE][assignment]` |
+| 0x0D | `QOP_DELIVER` | `[stream_hash:u64 LE][generation:u32 LE][packet_id:u16 BE][qos:u8][body_len:u16 LE][PUBLISH body]` |
+| 0x0E | `QOP_DELIVER_ACK` | `[stream_hash:u64 LE][generation:u32 LE][packet_id:u16 BE][stage:u8]` |
+| 0x0F | `QOP_NODE_PRESENT` | `[origin:u8]`; changes no durable state ([A node that does not come back](#a-node-that-does-not-come-back)) |
 
 `QOP_CONNECT`'s Will section and expiry trailer are additive: a
 parser written against the shorter shape stops at the last field it
@@ -82,8 +85,8 @@ followers and replay can locate the durable session record without the
 `session_slot` field — that field is the leader's local slot index and
 is not portable across nodes.
 
-Tagged proposals (QoS 1+ publishes and `QOP_PUBREL`, whose publisher ACK
-is gated on durability) arrive wrapped in `[correlation_id:u64 LE][body]`.
+Tagged proposals (the
+[substrate table](#substrate-primitives) lists them) arrive wrapped in `[correlation_id:u64 LE][body]`.
 The substrate strips the `correlation_id` before storing the entry, so
 the committed body is byte-identical to the untagged form. On the leader,
 the `correlation_id` is recovered from the matching publisher inflight;
@@ -100,12 +103,16 @@ ops) the `correlation_id`, then dispatches on the canonical op:
 | `QOP_CONNECT` | Allocate, resume or replace the session of this `(tenant, stream_hash)`; set `session_generation`, `keep_alive_ms`, `protocol`; end the connection it had, if any. The worker that proposed it sends the CONNACK. |
 | `QOP_DISCONNECT` | If the session's connection is still the one the entry names, deactivate the slot and publish or drop the Will. A session that ends with its connection goes, and `MSG_SESSION_DROP` has `topic_engine` purge its subscriptions; any other is kept for its expiry. |
 | `QOP_PUBLISH` | Emit `MSG_DEDUP_CHECK`, `MSG_RETAINED_WRITE` (if `retain`) on `out_messaging` and `MSG_TOPIC_PUBLISH` on `out_topic`. On the leader the publisher's PUBACK follows from `flow`'s ack component; on a follower the stash slot is allocated and released without a client-facing emit. For QoS 2, every node also opens the publisher's in-flight slot in the PUBLISH phase and records that phase on the dedupe entry, so the transaction is known to be live wherever it is replayed. |
-| `QOP_SUBSCRIBE` / `QOP_UNSUBSCRIBE` | Emit `MSG_TOPIC_SUBSCRIBE` / `MSG_TOPIC_UNSUBSCRIBE` for each filter, keyed to the apply-side slot. The worker that proposed it sends the SUBACK or UNSUBACK, with one reason per filter. |
+| `QOP_SUBSCRIBE` | Emit one `MSG_TOPIC_SUBSCRIBE` with every filter of the entry, keyed to the apply-side slot. `topic_engine` answers `MSG_TOPIC_SUBSCRIBED` with what became of each; the worker that proposed the entry then sends the SUBACK and the retained messages. |
+| `QOP_UNSUBSCRIBE` | Emit `MSG_TOPIC_UNSUBSCRIBE` for each filter. The worker that proposed it sends the UNSUBACK, with one reason per filter. |
 | `QOP_PUBREL` | Drive the QoS 2 phase transition on both the in-flight slot and the dedupe entry, opening the slot if the flow has none; on the leader the durability proof then fires PUBCOMP and releases it, on a follower the transition applies with no client-facing emit. Advancing is monotone, so a replayed or repeated PUBREL is a no-op on state and still answerable. |
 | `QOP_RETAINED_CLEAR` | Emit an explicit clear op on `out_messaging` keyed to `topic_hash`. |
 | `QOP_KAFKA_PRODUCE` | Enforce the producer's `(producer_id, epoch, sequence)`, then append the record batch to the topic-partition's log and stamp the logical offset the append lands at as the batch's base offset. |
 | `QOP_AMQP_PUBLISH` | Append the body to the routing key's message log (shared store with Kafka; entries are flagged raw so Kafka Fetch skips them and Basic.Get returns them verbatim). |
 | `QOP_KAFKA_OFFSET` | Record the consumer-group offset commit. |
+| `QOP_KAFKA_GROUP_GEN` / `QOP_KAFKA_GROUP_MEMBER` | Raise the group's generation; file the member and its assignment. |
+| `QOP_DELIVER` / `QOP_DELIVER_ACK` | Update what the session is owed ([session_continuity.md](session_continuity.md#exact-replay)). |
+| `QOP_NODE_PRESENT` | Note that the node is there. |
 
 Apply-side handlers stay bounded per tick (a fixed inner-loop cap); the
 substrate paces committed-entry emission, so replaying a large WAL is the
@@ -142,6 +149,26 @@ are open. `session_processor.self_id` is how it knows which were its own:
 hold, it ends it. Set `self_id` in every graph, to the node's replica id as
 in `consensus`. A graph that leaves it out keeps those sessions connected
 until their clients return.
+
+### A node that does not come back
+
+Only the node a client is connected through proposes the end of that
+connection, so a node that is lost for good would leave its sessions
+connected for ever: no Will, no expiry. The other nodes end them.
+
+While a partition has clients connected through another node, each node
+proposes `QOP_NODE_PRESENT` to it every tenth of
+`session_processor.absent_after_ms` (default 300000; 0 turns this off). A
+node that has applied ten of its own since it last applied anything from
+another takes that one as gone, and proposes the `QOP_DISCONNECT` of each
+session connected through it. The Will and the expiry follow as for any lost
+connection. Nothing is proposed while every client is on one node.
+
+Absence is counted in applied entries, not in time, so a partition that
+stalls finds nobody gone when it recovers. A node that was cut off and
+returns applies those DISCONNECTs, and closes the connections it still holds
+for them (MQTT 5: reason 0x88); the clients connect again. This needs
+`self_id`.
 
 ## The committed stream
 
@@ -226,8 +253,8 @@ this surface.
 
 | Substrate primitive | Quantum op(s) | Consumer |
 |---|---|---|
-| `proposals` (untagged) | `QOP_CONNECT`, `QOP_DISCONNECT`, `QOP_SUBSCRIBE`, `QOP_UNSUBSCRIBE`, `QOP_RETAINED_CLEAR`, QoS 0 `QOP_PUBLISH`, `acks=0` `QOP_KAFKA_PRODUCE`, non-confirm `QOP_AMQP_PUBLISH`, `QOP_KAFKA_OFFSET` | `session_processor` |
-| `proposals_tagged` | QoS 1+ `QOP_PUBLISH`, `QOP_PUBREL`, `acks!=0` `QOP_KAFKA_PRODUCE`, confirm-mode `QOP_AMQP_PUBLISH` | `session_processor` |
+| `proposals` (untagged): at most once, and nobody is told of a loss | QoS 0 `QOP_PUBLISH`, `acks=0` `QOP_KAFKA_PRODUCE`, non-confirm `QOP_AMQP_PUBLISH` | `session_processor` |
+| `proposals_tagged`: a refusal is answered | Every other op | `session_processor` |
 | `proposal_assigned` (echo) | Binds `correlation_id → (session_slot, packet_id, op)`; emits `MSG_ACK_REGISTER`. A `MSG_PROPOSAL_REFUSED` `[correlation_id][status][leader]` instead frees the correlation at once and fails the operation (MQTT: DISCONNECT with the mapped reason, the client resends; Kafka: the partition's error; AMQP: Basic.Nack; OffsetCommit: every partition `REQUEST_TIMED_OUT`), counted as `proposals_refused_raft` | `session_processor` → `flow`'s ack component (assignments only) |
 | `committed_entries` | Sole apply-side translation of session / dedup / retained / offline / topic state | `session_processor.committed_in` — the stream's ONLY consumer |
 | `session_processor.cp_out` | Every committed entry that is not a Quantum op (epoch, migration, admin, config records), re-emitted verbatim as `MSG_COMMITTED_ENTRY` | `control_plane.committed_entries` |

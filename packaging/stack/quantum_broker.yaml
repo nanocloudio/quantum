@@ -135,6 +135,7 @@ wiring:
   - { from: session_processor.proposals_tagged, to: partition_router.proposals_tagged }
   - { from: partition_router.proposals_tagged_p0, to: consensus.proposals_partitioned_tagged, buffer_bytes: 65536 }
   - { from: consensus.proposal_assigned, to: session_processor.assigned_in }
+  - { from: partition_router.refused, to: session_processor.assigned_in }
   - { from: peer_router.peer_rx, to: consensus.ack, buffer_bytes: 65536 }
   - { from: consensus.net_out, to: peer_router.peer_tx, buffer_bytes: 65536 }
   - { from: consensus.rpc_out, to: peer_router.peer_tx, buffer_bytes: 65536 }

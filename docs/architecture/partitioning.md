@@ -36,10 +36,11 @@ built for, and the sections that depend on that authority say so.
 Routing is two mappings, and keeping them separate is what makes the
 cluster resizable:
 
-```
-shard = hash64(domain, tenant_id, key) % VIRTUAL_SHARDS   (2^18, fixed)
-prg   = shard_map[shard]  ?:  jump_consistent_hash(shard, prg_count)
-```
+<p align="center">
+  <img src="../diagrams/shard-placement.svg"
+       alt="The domain, tenant and key hash to one of 2^18 virtual shards, which is fixed. The shard maps to a PRG through its shard_map override if it has one, otherwise through jump_consistent_hash over prg_count."
+       width="920">
+</p>
 
 The **virtual shard space is fixed for the life of a cluster**, so a
 shard id means the same thing on every node and in every log record.

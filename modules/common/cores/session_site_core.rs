@@ -101,6 +101,10 @@ pub const SITE_QOS2_PUBREC: u8 = 1;
 /// next packet id, expiry, receive maximum.
 const SITE_FIXED: usize = 4 + 16 + 4 + 4 + 8 + 4 + 8 + 4 + 4 + 4 + 1 + 4 + 4 + 4 + 2;
 const SITE_SUB_HDR: usize = 1 + 1 + 2;
+/// On a subscription's options byte: its identifier, 4 bytes, follows the
+/// header. The bit is one no client's options carry.
+const SITE_SUB_HAS_ID: u8 = 0x40;
+const SITE_SUB_MAX: usize = SITE_SUB_HDR + 4 + SITE_FILTER_MAX;
 /// Flags, then the Will: present, QoS, retain, delay, and the topic and
 /// payload lengths.
 const SITE_WILL_HDR: usize = 1 + 1 + 1 + 1 + 4 + 2 + 2;
@@ -111,7 +115,7 @@ pub const SITE_RECORD_MAX: usize = SITE_FIXED
     + SITE_WILL_TOPIC_MAX
     + SITE_WILL_PAYLOAD_MAX
     + 1
-    + SITE_SUBS_MAX * (SITE_SUB_HDR + SITE_FILTER_MAX)
+    + SITE_SUBS_MAX * SITE_SUB_MAX
     + 1
     + SITE_INFLIGHT_MAX * SITE_INFLIGHT_LEN
     + 1
@@ -122,9 +126,11 @@ pub const SITE_RECORD_MAX: usize = SITE_FIXED
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SiteSub {
     pub qos: u8,
-    /// Subscription options byte, carried as recorded. The broker applies
-    /// no MQTT 5 subscription options, so the worker records 0.
+    /// The MQTT 5 subscription options beside the QoS, as the client sent
+    /// them: No Local, Retain As Published, Retain Handling.
     pub options: u8,
+    /// Its Subscription Identifier; 0 for none.
+    pub sub_id: u32,
     pub len: u16,
     pub filter: [u8; SITE_FILTER_MAX],
 }
@@ -134,6 +140,7 @@ impl SiteSub {
         Self {
             qos: 0,
             options: 0,
+            sub_id: 0,
             len: 0,
             filter: [0; SITE_FILTER_MAX],
         }
@@ -352,7 +359,7 @@ impl SiteSession {
         n += usize::from(self.will_payload_len).min(SITE_WILL_PAYLOAD_MAX);
         let mut i = 0usize;
         while i < usize::from(self.sub_count).min(SITE_SUBS_MAX) {
-            n += SITE_SUB_HDR + usize::from(self.subs[i].len);
+            n += sub_hdr_len(self.subs[i].sub_id) + usize::from(self.subs[i].len);
             i += 1;
         }
         n += usize::from(self.inflight_count) * SITE_INFLIGHT_LEN;
@@ -414,8 +421,8 @@ impl SiteSession {
             if s.len == 0 || usize::from(s.len) > SITE_FILTER_MAX {
                 return 0;
             }
-            w.put(&[s.qos, s.options]);
-            w.put(&s.len.to_le_bytes());
+            let (h, hn) = sub_hdr(s.qos, s.options, s.sub_id, s.len);
+            w.put(&h[..hn]);
             w.put(s.filter());
             i += 1;
         }
@@ -524,10 +531,16 @@ impl SiteSession {
             if len == 0 || usize::from(len) > SITE_FILTER_MAX || qos > 2 {
                 return Err(SS_CORRUPT);
             }
+            let sub_id = if options & SITE_SUB_HAS_ID != 0 {
+                r.u32()?
+            } else {
+                0
+            };
             let f = r.take(usize::from(len))?;
             let e = &mut s.subs[i];
             e.qos = qos;
-            e.options = options;
+            e.options = options & !SITE_SUB_HAS_ID;
+            e.sub_id = sub_id;
             e.len = len;
             e.filter[..f.len()].copy_from_slice(f);
             i += 1;
@@ -681,8 +694,9 @@ pub const SITE_SUB_BOOK: usize = 256;
 /// Bytes of a session's book section in a handoff record (QSR2): its
 /// subscriptions within the site record's own bounds, so a session that
 /// moves between workers stays exportable.
-/// `[flags:1][count:1] count × [qos:1][options:1][len:2 LE][filter]`.
-pub const SITE_BOOK_SECTION_MAX: usize = 2 + SITE_SUBS_MAX * (SITE_SUB_HDR + SITE_FILTER_MAX);
+/// `[flags:1][count:1] count × [qos:1][options:1][len:2 LE][sub_id:4 LE]`
+/// `[filter]`, `sub_id` there only with [`SITE_SUB_HAS_ID`] on the options.
+pub const SITE_BOOK_SECTION_MAX: usize = 2 + SITE_SUBS_MAX * SITE_SUB_MAX;
 /// Book section flag: the exporting worker's book did not hold the
 /// session's subscriptions whole.
 const BOOK_SECTION_LOST: u8 = 1 << 0;
@@ -696,6 +710,7 @@ pub struct SiteSubEntry {
     pub qos: u8,
     pub options: u8,
     pub len: u16,
+    pub sub_id: u32,
     pub slot: u32,
     pub filter: [u8; SITE_FILTER_MAX],
 }
@@ -707,6 +722,7 @@ impl SiteSubEntry {
             qos: 0,
             options: 0,
             len: 0,
+            sub_id: 0,
             slot: 0,
             filter: [0; SITE_FILTER_MAX],
         }
@@ -750,11 +766,12 @@ impl SiteSubBook {
     /// A committed subscription of the session at `slot`: added, or its
     /// QoS replaced when the filter is already booked.
     pub fn subscribe(&mut self, slot: u32, qos: u8, filter: &[u8]) {
-        self.subscribe_with(slot, qos, 0, filter);
+        self.subscribe_with(slot, qos, 0, 0, filter);
     }
 
-    /// [`Self::subscribe`] with the subscription's options byte.
-    pub fn subscribe_with(&mut self, slot: u32, qos: u8, options: u8, filter: &[u8]) {
+    /// [`Self::subscribe`] with the subscription's options byte and its
+    /// identifier.
+    pub fn subscribe_with(&mut self, slot: u32, qos: u8, options: u8, sub_id: u32, filter: &[u8]) {
         if filter.is_empty() || filter.len() > SITE_FILTER_MAX {
             self.lose(slot);
             return;
@@ -767,6 +784,7 @@ impl SiteSubBook {
         }) {
             e.qos = qos;
             e.options = options;
+            e.sub_id = sub_id;
             return;
         }
         let Some(e) = self.entries.iter_mut().find(|e| e.used == 0) else {
@@ -778,6 +796,7 @@ impl SiteSubBook {
         e.slot = slot;
         e.qos = qos;
         e.options = options;
+        e.sub_id = sub_id;
         e.len = filter.len() as u16;
         e.filter[..filter.len()].copy_from_slice(filter);
     }
@@ -844,11 +863,11 @@ impl SiteSubBook {
         let mut n = 0u8;
         for e in self.of(slot) {
             let len = usize::from(e.len);
-            out[at] = e.qos;
-            out[at + 1] = e.options;
-            out[at + 2..at + 4].copy_from_slice(&e.len.to_le_bytes());
-            out[at + 4..at + 4 + len].copy_from_slice(&e.filter[..len]);
-            at += SITE_SUB_HDR + len;
+            let (h, hn) = sub_hdr(e.qos, e.options, e.sub_id, e.len);
+            out[at..at + hn].copy_from_slice(&h[..hn]);
+            at += hn;
+            out[at..at + len].copy_from_slice(&e.filter[..len]);
+            at += len;
             n += 1;
         }
         out[0] = 0;
@@ -877,27 +896,20 @@ impl SiteSubBook {
         // Parse whole before booking any of it.
         let mut at = 2usize;
         for _ in 0..count {
-            let Some(h) = b.get(at..at + SITE_SUB_HDR) else {
+            let Some((_, next)) = read_sub(b, at) else {
                 self.lose(slot);
                 return false;
             };
-            let len = usize::from(u16::from_le_bytes([h[2], h[3]]));
-            if h[0] > 2 || len == 0 || len > SITE_FILTER_MAX || b.len() < at + SITE_SUB_HDR + len {
-                self.lose(slot);
-                return false;
-            }
-            at += SITE_SUB_HDR + len;
+            at = next;
         }
         if at != b.len() {
             self.lose(slot);
             return false;
         }
         let mut at = 2usize;
-        for _ in 0..count {
-            let len = usize::from(u16::from_le_bytes([b[at + 2], b[at + 3]]));
-            let f = &b[at + SITE_SUB_HDR..at + SITE_SUB_HDR + len];
-            self.subscribe_with(slot, b[at], b[at + 1], f);
-            at += SITE_SUB_HDR + len;
+        while let Some((s, next)) = read_sub(b, at) {
+            self.subscribe_with(slot, s.qos, s.options, s.sub_id, s.filter);
+            at = next;
         }
         true
     }
@@ -908,6 +920,58 @@ impl SiteSubBook {
             .iter()
             .filter(move |e| e.used != 0 && e.slot == slot)
     }
+}
+
+/// The bytes before a subscription's filter.
+const fn sub_hdr_len(sub_id: u32) -> usize {
+    if sub_id != 0 {
+        SITE_SUB_HDR + 4
+    } else {
+        SITE_SUB_HDR
+    }
+}
+
+/// `[qos][options][len:2 LE]` and, when there is one, `[sub_id:4 LE]`; with
+/// its length.
+fn sub_hdr(qos: u8, options: u8, sub_id: u32, len: u16) -> ([u8; SITE_SUB_HDR + 4], usize) {
+    let n = sub_hdr_len(sub_id);
+    let flag = if sub_id != 0 { SITE_SUB_HAS_ID } else { 0 };
+    let l = len.to_le_bytes();
+    let i = sub_id.to_le_bytes();
+    let options = (options & !SITE_SUB_HAS_ID) | flag;
+    ([qos, options, l[0], l[1], i[0], i[1], i[2], i[3]], n)
+}
+
+/// One subscription of a book section.
+struct SectionSub<'a> {
+    qos: u8,
+    options: u8,
+    sub_id: u32,
+    filter: &'a [u8],
+}
+
+/// The subscription at `at` of a book section, and where the next starts.
+fn read_sub(b: &[u8], at: usize) -> Option<(SectionSub<'_>, usize)> {
+    let h = b.get(at..at + SITE_SUB_HDR)?;
+    let len = usize::from(u16::from_le_bytes([h[2], h[3]]));
+    if h[0] > 2 || len == 0 || len > SITE_FILTER_MAX {
+        return None;
+    }
+    let mut from = at + SITE_SUB_HDR;
+    let mut sub_id = 0;
+    if h[1] & SITE_SUB_HAS_ID != 0 {
+        let i = b.get(from..from + 4)?;
+        sub_id = u32::from_le_bytes([i[0], i[1], i[2], i[3]]);
+        from += 4;
+    }
+    let filter = b.get(from..from + len)?;
+    let s = SectionSub {
+        qos: h[0],
+        options: h[1] & !SITE_SUB_HAS_ID,
+        sub_id,
+        filter,
+    };
+    Some((s, from + len))
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────

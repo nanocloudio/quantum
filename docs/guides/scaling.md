@@ -13,9 +13,11 @@ migration itself is driven through the admin surface — `POST
 /admin/migrate-begin`, then `/admin/migrate-phase-done` once per phase
 — and walks:
 
-```
-PLANNED → PROVISIONING → COPYING → CATCHING_UP → FENCED → ACTIVE → RETIRING → DONE
-```
+<p align="center">
+  <img src="../diagrams/migration-phases.svg"
+       alt="PLANNED, PROVISIONING, COPYING and CATCHING_UP come before the fence, and each can end in ABORTED. FENCED, ACTIVE, RETIRING and DONE follow it and only go forward."
+       width="920">
+</p>
 
 Three properties hold across that walk. Each phase record is committed
 through Raft before that phase's work may begin, so a controller that

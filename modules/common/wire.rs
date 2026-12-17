@@ -340,19 +340,139 @@ pub const DEDUP_KEY_LEN: usize = 20;
 pub const DEDUP_PHASE_NONE: u8 = 0xFF;
 
 // Topic routing
-/// `[tenant:u32 LE][qos:u8][from:u8][topic_len:u16 LE][topic]`
-/// `[user_props][payload]`. `from` is the raft partition that carried the
+/// `[tenant:u32 LE][qos:u8][from:u8][topic_len:u16 LE][publisher:u64 LE]`
+/// `[topic][user_props][payload]` ([`TOPIC_PUBLISH_HDR`] bytes before the
+/// topic). `qos` carries [`TOPIC_PUBLISH_RETAIN`] when the client published
+/// it with RETAIN set. `from` is the raft partition that carried the
 /// publish, plus one; its deliveries name it too, so one a session is still
-/// owed goes in that partition's snapshot.
+/// owed goes in that partition's snapshot. `publisher` is the stream hash of
+/// the session that published it, 0 for none.
 pub const MSG_TOPIC_PUBLISH: u8 = 0xA8;
-/// `[tenant:u32 LE][session_slot:u32 LE][qos:u8][worker:u8]`
-/// `[filter_len:u16 LE][filter][stream_hash:u64 LE][from:u8]`.
+/// Bytes before a [`MSG_TOPIC_PUBLISH`]'s topic.
+pub const TOPIC_PUBLISH_HDR: usize = 4 + 1 + 1 + 2 + 8;
+/// On a [`MSG_TOPIC_PUBLISH`]'s QoS byte: published with RETAIN set.
+pub const TOPIC_PUBLISH_RETAIN: u8 = 0x04;
+
+/// [`encode_topic_publish_hdr`]'s fields.
+#[derive(Clone, Copy)]
+pub struct TopicPublish {
+    pub tenant: u32,
+    pub qos: u8,
+    pub retain: bool,
+    pub from: u8,
+    pub topic_len: u16,
+    pub publisher: u64,
+}
+
+/// Write a [`MSG_TOPIC_PUBLISH`]'s header at the front of `out`; the topic,
+/// the user properties and the payload follow it.
+pub fn encode_topic_publish_hdr(out: &mut [u8; TOPIC_PUBLISH_HDR], p: &TopicPublish) {
+    out[..4].copy_from_slice(&p.tenant.to_le_bytes());
+    out[4] = (p.qos & 0x03) | if p.retain { TOPIC_PUBLISH_RETAIN } else { 0 };
+    out[5] = p.from;
+    out[6..8].copy_from_slice(&p.topic_len.to_le_bytes());
+    out[8..16].copy_from_slice(&p.publisher.to_le_bytes());
+}
+
+/// The filters of one committed SUBSCRIBE: [`TOPIC_SUBSCRIBE_HDR`] bytes,
+/// `[tenant:u32 LE][session_slot:u32 LE][stream_hash:u64 LE][cid:u64 LE]`
+/// `[worker:u8][from:u8][answer:u8]`, then per filter `[code:u8]`
+/// `[options:u8][sub_id:u32 LE][len:u16 LE][filter]`
+/// ([`TOPIC_FILTER_HDR`] bytes before the filter). `options` is the MQTT 5
+/// Subscription Options byte (`SUB_*`), `sub_id` the Subscription
+/// Identifier, 0 for none. A filter whose `code` is not 0 is passed over.
+/// With `answer` set the same record comes back as [`MSG_TOPIC_SUBSCRIBED`].
 pub const MSG_TOPIC_SUBSCRIBE: u8 = 0xA9;
+/// A [`MSG_TOPIC_SUBSCRIBE`] answered, on the worker's delivery port: each
+/// `code` is now [`SUB_CODE_NEW`], [`SUB_CODE_HELD`], or why the filter was
+/// refused (a reason code, 0x80 and up).
+pub const MSG_TOPIC_SUBSCRIBED: u8 = 0xAF;
+/// Bytes before a [`MSG_TOPIC_SUBSCRIBE`]'s first filter.
+pub const TOPIC_SUBSCRIBE_HDR: usize = 4 + 4 + 8 + 8 + 1 + 1 + 1;
+/// Where its correlation is.
+pub const TOPIC_SUBSCRIBE_CID: usize = 16;
+/// Where it names the worker holding the session.
+pub const TOPIC_SUBSCRIBE_WORKER: usize = 24;
+/// Where it names the raft partition that carried it, plus one.
+pub const TOPIC_SUBSCRIBE_FROM: usize = 25;
+/// Where it asks for an answer.
+pub const TOPIC_SUBSCRIBE_ANSWER: usize = 26;
+/// Bytes of one of its filters before the filter itself.
+pub const TOPIC_FILTER_HDR: usize = 1 + 1 + 4 + 2;
+/// The filter is subscribed to, and was not before.
+pub const SUB_CODE_NEW: u8 = 0;
+/// The session was subscribed to the filter already; its options are the
+/// new ones.
+pub const SUB_CODE_HELD: u8 = 1;
+
+/// The MQTT 5 Subscription Options byte (§3.8.3.1), as the client sent it:
+/// its maximum QoS.
+pub const SUB_QOS: u8 = 0x03;
+/// No Local: not what this client published.
+pub const SUB_NO_LOCAL: u8 = 0x04;
+/// Retain As Published: RETAIN as the publisher set it.
+pub const SUB_RETAIN_AS_PUBLISHED: u8 = 0x08;
+/// Retain Handling: 0x00 retained messages at every subscribe, 0x10 at a new
+/// subscription only, 0x20 never.
+pub const SUB_RETAIN_HANDLING: u8 = 0x30;
+/// Reserved in the packet, and set by the broker where a subscription is
+/// recorded with a Subscription Identifier: `[sub_id:u32 LE]` follows.
+pub const SUB_HAS_ID: u8 = 0x40;
+/// Set on a byte that is a refusal, not options.
+pub const SUB_REFUSED: u8 = 0x80;
+
+/// The Subscription Identifier that follows the options byte `options`, cut
+/// off the front of `rest`: 0 for none, `None` when it is cut short.
+pub fn take_sub_id(options: u8, rest: &mut &[u8]) -> Option<u32> {
+    if options & (SUB_HAS_ID | SUB_REFUSED) != SUB_HAS_ID {
+        return Some(0);
+    }
+    let (id, tail) = rest.split_first_chunk::<4>()?;
+    *rest = tail;
+    Some(u32::from_le_bytes(*id))
+}
+
+/// A publish's user properties, between its topic and its payload wherever
+/// it is carried: `[head:u8][sub_id:u32 LE]` then per property
+/// `[key_len:u16 BE][key][val_len:u16 BE][val]`. `head` is their count, with
+/// [`PROPS_SUB_ID`] when the identifier is there (a delivery's only) and
+/// [`PROPS_RETAIN`] on a logged delivery that was sent with RETAIN set.
+pub const PROPS_COUNT: u8 = 0x0F;
+/// See [`PROPS_COUNT`].
+pub const PROPS_SUB_ID: u8 = 0x80;
+/// See [`PROPS_COUNT`].
+pub const PROPS_RETAIN: u8 = 0x40;
+
+/// Bytes of a user-property block before its first property.
+pub const fn props_head_len(head: u8) -> usize {
+    if head & PROPS_SUB_ID != 0 {
+        5
+    } else {
+        1
+    }
+}
+
+/// The length of the user-property block at the front of `buf`, or `None`
+/// for one that is malformed.
+pub fn user_props_block_len(buf: &[u8]) -> Option<usize> {
+    let head = *buf.first()?;
+    let mut off = props_head_len(head);
+    for _ in 0..2 * (head & PROPS_COUNT) {
+        let n = buf.get(off..)?.first_chunk()?;
+        off += 2 + usize::from(u16::from_be_bytes(*n));
+    }
+    (off <= buf.len()).then_some(off)
+}
 pub const MSG_TOPIC_UNSUBSCRIBE: u8 = 0xAC;
 /// `[session_slot:u32 LE][qos:u8][from:u8][_pad:u8;2][tenant:u32 LE]`
 /// `[topic_len:u16 LE][topic][user_props][payload]`, `from` as in
-/// [`MSG_TOPIC_PUBLISH`].
+/// [`MSG_TOPIC_PUBLISH`], and [`DELIVERY_RETAIN`] on the QoS byte of one sent
+/// with RETAIN set.
 pub const MSG_TOPIC_DELIVER: u8 = 0xAA;
+/// On a delivery envelope's QoS byte: the client is sent it with RETAIN set
+/// — what a new subscription found retained (MQTT 3.1.1 §3.3.1.3), or a
+/// publish whose subscription asked for RETAIN as published.
+pub const DELIVERY_RETAIN: u8 = 0x10;
 /// Where a delivery envelope says which raft partition carried it.
 pub const DELIVERY_FROM: usize = 5;
 /// The largest `MSG_TOPIC_DELIVER` envelope: a MAX_PACKET-class publish
@@ -385,9 +505,11 @@ pub const MSG_RETAINED_WRITE: u8 = 0xB2;
 /// Request, worker → `messaging`: `[tenant:u32 LE][session_slot:u32 LE]`
 /// `[sub_qos:u8][pattern_len:u16 LE][pattern][from:u32 LE][max:u16 LE]` —
 /// at most `max` retained entries matching `pattern`, scanning from entry
-/// `from`. Each answer, `messaging` → worker:
+/// `from`; the optional `[sub_id:u32 LE]` after `max` is echoed in each
+/// answer. Each answer, `messaging` → worker:
 /// `[tenant:u32 LE][topic_hash:u64 LE][session_slot:u32 LE][sub_qos:u8]`
-/// `[topic_len:u16 LE][topic][payload_len:u32 LE][payload][from:u8]`; then
+/// `[topic_len:u16 LE][topic][payload_len:u32 LE][payload][from:u8]`
+/// `[sub_id:u32 LE]`; then
 /// [`MSG_RETAINED_READ_END`]. `max` is the credit the worker reserved
 /// room for, so every answer it is sent has somewhere to go.
 pub const MSG_RETAINED_READ: u8 = 0xB3;
@@ -1516,9 +1638,11 @@ pub const MQTT5_RECEIVE_MAXIMUM: u16 = 16;
 /// `(tenant, stream_hash)`.
 ///
 /// V2 op-body: `[stream_hash:u64 LE][correlation:u64 LE]` then per filter
-/// `[qos:u8][len:u16 BE][filter]`; `correlation` as in `QOP_CONNECT`, for
-/// the SUBACK. A `qos` with bit 7 set is a filter the broker refused, kept
-/// in its place as that filter's SUBACK reason code.
+/// `[options:u8][sub_id:u32 LE][len:u16 BE][filter]`; `correlation` as in
+/// `QOP_CONNECT`, for the SUBACK. `options` is the MQTT 5 Subscription
+/// Options byte, and `sub_id` is there only with [`SUB_HAS_ID`] set on it.
+/// One with bit 7 set is a filter the broker refused, kept in its place as
+/// that filter's SUBACK reason code.
 ///
 /// V1 op-body, one filter: `[req_qos:u8][stream_hash:u64 LE]
 /// [topic_len:u16 BE][topic]`.
@@ -1527,7 +1651,7 @@ pub const QOP_SUBSCRIBE: u8 = 0x04;
 /// UNSUBSCRIBE: remove filters from the subscriptions of the session
 /// identified by `stream_hash`.
 ///
-/// V2 op-body: as `QOP_SUBSCRIBE`'s.
+/// V2 op-body: as `QOP_SUBSCRIBE`'s, its options 0.
 ///
 /// V1 op-body, one filter: `[stream_hash:u64 LE][topic_len:u16 BE][topic]`.
 pub const QOP_UNSUBSCRIBE: u8 = 0x05;
@@ -1649,9 +1773,7 @@ pub const QOP_AMQP_PUBLISH: u8 = 0x09;
 /// KAFKA_OFFSET: one consumer-group offset commit. Durable (offset
 /// commits survive restart exactly like session records, per
 /// docs/architecture/kafka_adapter.md §Consumer groups); the
-/// OffsetCommitResponse is NOT gated on durability — a lost commit
-/// re-consumes from the previous offset, which the at-least-once
-/// contract already admits.
+/// OffsetCommitResponse waits until it is.
 ///
 /// Op-body: `[group_len:u16 LE][group][topic_len:u16 LE][topic]
 ///           [partition:u16 LE][offset:i64 LE]`.
@@ -1711,6 +1833,12 @@ pub const QOP_DELIVER: u8 = 0x0D;
 /// went out), 2 = complete (PUBACK for QoS 1, PUBCOMP for QoS 2). Applies
 /// to a delivery logged at its generation or an earlier one.
 pub const QOP_DELIVER_ACK: u8 = 0x0E;
+
+/// NODE PRESENT: the node `origin` is there, proposed to each partition
+/// that has clients connected through some other node
+/// (`node_presence_core`). Op-body: `[origin:u8]`. It changes no durable
+/// state; what comes of its absence is a `QOP_DISCONNECT`.
+pub const QOP_NODE_PRESENT: u8 = 0x0F;
 
 // ── Disconnect reasons (QOP_DISCONNECT body) ────────────────────────────────
 

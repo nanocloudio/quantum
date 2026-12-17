@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="346" viewBox="0 0 920 346"
+     role="img" aria-labelledby="t d"
+     font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
+  <title id="t">The phases of a migration</title>
+  <desc id="d">Before the fence: PLANNED, PROVISIONING, COPYING and CATCHING_UP. An abort or a timeout in any of them ends in ABORTED. From the fence on there is no way back: FENCED, ACTIVE, RETIRING and DONE.</desc>
+  <style>
+    /* Diagram palette. Every diagram paints its own white background (.bg), so it reads the same
+       on any page and in any viewer. Text is one neutral ink; each box's border is a deeper shade
+       of its own fill; colour otherwise lives in fills, lines and marks. */
+
+    .bg    { fill: #ffffff; }
+
+    /* Text */
+    .band, .lab, .labr, .name, .corename, .head, .headl, .headr, .sub, .note, .cell,
+    .key, .keyr, .tag, .tagl, .chip, .btn, .btnl, .targets { fill: #1f2328; }
+    .band, .lab, .labr { font-size: 11px; letter-spacing: 2.2px; }
+    .band  { text-anchor: middle; }
+    .lab   { text-anchor: start; }
+    .labr  { text-anchor: end; }
+    .name, .corename { font-size: 14px; font-weight: 600; letter-spacing: .5px; text-anchor: middle; }
+    .head, .headl, .headr { font-size: 12.5px; font-weight: 600; }
+    .head  { text-anchor: middle; }
+    .headl { text-anchor: start; }
+    .headr { text-anchor: end; font-weight: 400; }
+    .sub   { font-size: 11.5px; text-anchor: middle; }
+    .note  { font-size: 12px; text-anchor: middle; }
+    .cell  { font-size: 12.5px; text-anchor: middle; }
+    .key, .keyr { font-size: 12px; }
+    .key   { text-anchor: start; }
+    .keyr  { text-anchor: end; }
+    .tag, .tagl { font-size: 11px; }
+    .tag   { text-anchor: middle; }
+    .tagl  { text-anchor: start; }
+    .chip  { font-size: 10.5px; font-weight: 600; letter-spacing: 1px; text-anchor: middle; }
+    .btn, .btnl { font-size: 12.5px; font-weight: 600; text-anchor: middle; }
+    .targets { font-size: 12px; text-anchor: middle; }
+    .mono, .targets { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+    /* Primary: neutrals and the accent */
+    .box   { fill: #ffffff; stroke: #8c959f; }
+    .core  { fill: #eaf5ff; stroke: #54aeff; }
+    .frame { fill: none; stroke: #1f2328; stroke-width: 1.4; }
+    .plat  { fill: none; stroke: #1f2328; stroke-dasharray: 4 3; }
+    .wire  { fill: none; stroke: #6e7781; stroke-width: 1.4; }
+    .live  { fill: none; stroke: #0969da; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .fail  { fill: none; stroke: #6e7781; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .rule  { fill: none; stroke: #d1d9e0; }
+    .lead  { fill: none; stroke: #afb8c1; }
+    .gut   { fill: #8c959f; }
+    .add   { fill: #eaeef2; }
+    .dot   { fill: #8c959f; }
+    .dotl  { fill: #0969da; }
+    .ring  { fill: none; stroke: #6e7781; stroke-width: 1.2; }
+    .arrow { fill: #6e7781; }
+    .arrowl { fill: #0969da; }
+
+    /* Secondary: hues for colour-coding categories. -box is a tinted fill with a matching edge;
+       -soft is a paler box that nests inside its -box; -line is a stroke, combined with .wire,
+       .live or .frame; -mark fills dots, gutters and arrowheads. */
+    .teal-box   { fill: #d3f0e9; stroke: #4ac2ae; } .teal-soft   { fill: #f3fbf9; stroke: #4ac2ae; } .teal-line   { stroke: #13897b; } .teal-mark   { fill: #13897b; }
+    .green-box  { fill: #d7f2de; stroke: #4ac26b; } .green-soft  { fill: #f4fbf6; stroke: #4ac26b; } .green-line  { stroke: #1a7f37; } .green-mark  { fill: #1a7f37; }
+    .amber-box  { fill: #fbefc0; stroke: #d4a72c; } .amber-soft  { fill: #fefbec; stroke: #d4a72c; } .amber-line  { stroke: #9a6700; } .amber-mark  { fill: #9a6700; }
+    .orange-box { fill: #fbe4d2; stroke: #fb8f44; } .orange-soft { fill: #fef8f2; stroke: #fb8f44; } .orange-line { stroke: #bc4c00; } .orange-mark { fill: #bc4c00; }
+    .red-box    { fill: #fbdcda; stroke: #ff8182; } .red-soft    { fill: #fef6f5; stroke: #ff8182; } .red-line    { stroke: #cf222e; } .red-mark    { fill: #cf222e; }
+    .pink-box   { fill: #f9dcec; stroke: #ff80c8; } .pink-soft   { fill: #fef6fa; stroke: #ff80c8; } .pink-line   { stroke: #bf3989; } .pink-mark   { fill: #bf3989; }
+    .purple-box { fill: #e9e0fb; stroke: #c297ff; } .purple-soft { fill: #f9f6fe; stroke: #c297ff; } .purple-line { stroke: #8250df; } .purple-mark { fill: #8250df; }
+
+    /* High contrast: darker ink, edges and lines; fills unchanged. */
+    @media (prefers-contrast: more) {
+      .band, .lab, .labr, .name, .corename, .head, .headl, .headr, .sub, .note, .cell,
+      .key, .keyr, .tag, .tagl, .chip, .btn, .btnl, .targets { fill: #000000; }
+      .box, .core, .frame, .plat, .wire, .fail, .ring, .lead,
+      .teal-box, .green-box, .amber-box, .orange-box, .red-box, .pink-box, .purple-box,
+      .teal-soft, .green-soft, .amber-soft, .orange-soft, .red-soft, .pink-soft, .purple-soft { stroke: #24292f; }
+      .live  { stroke: #023b95; }
+      .rule  { stroke: #59636e; }
+      .gut, .dot, .arrow { fill: #24292f; }
+      .dotl, .arrowl { fill: #023b95; }
+    }
+  </style>
+  <rect class="bg" width="100%" height="100%"/>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrow" d="M0 1 L9 5 L0 9 z"/></marker>
+    <marker id="al" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowl" d="M0 1 L9 5 L0 9 z"/></marker>
+  </defs>
+  <rect class="plat" x="40" y="40" width="840" height="116" rx="12"/>
+  <text class="lab" x="60" y="64">BEFORE THE FENCE · ANY PHASE CAN ABORT</text>
+  <rect class="frame" x="40" y="190" width="840" height="116" rx="12"/>
+  <text class="lab" x="146" y="214">FROM THE FENCE ON · ONLY FORWARD</text>
+  <rect class="box" x="60" y="80" width="132" height="52" rx="6"/>
+  <text class="head" x="126" y="111">PLANNED</text>
+  <path class="wire" d="M192 106 L224 106" marker-end="url(#a)"/>
+  <rect class="box" x="224" y="80" width="132" height="52" rx="6"/>
+  <text class="head" x="290" y="111">PROVISIONING</text>
+  <path class="wire" d="M356 106 L388 106" marker-end="url(#a)"/>
+  <rect class="box" x="388" y="80" width="132" height="52" rx="6"/>
+  <text class="head" x="454" y="111">COPYING</text>
+  <path class="wire" d="M520 106 L552 106" marker-end="url(#a)"/>
+  <rect class="box" x="552" y="80" width="132" height="52" rx="6"/>
+  <text class="head" x="618" y="111">CATCHING_UP</text>
+  <rect class="core" x="60" y="230" width="132" height="52" rx="6"/>
+  <text class="head" x="126" y="261">FENCED</text>
+  <path class="wire" d="M192 256 L224 256" marker-end="url(#a)"/>
+  <rect class="box" x="224" y="230" width="132" height="52" rx="6"/>
+  <text class="head" x="290" y="261">ACTIVE</text>
+  <path class="wire" d="M356 256 L388 256" marker-end="url(#a)"/>
+  <rect class="box" x="388" y="230" width="132" height="52" rx="6"/>
+  <text class="head" x="454" y="261">RETIRING</text>
+  <path class="wire" d="M520 256 L552 256" marker-end="url(#a)"/>
+  <rect class="box" x="552" y="230" width="132" height="52" rx="6"/>
+  <text class="head" x="618" y="261">DONE</text>
+  <path class="wire" d="M618 132 L618 173 L126 173 L126 230" marker-end="url(#a)"/>
+  <path class="fail" d="M684 106 L740 106" marker-end="url(#a)"/>
+  <text class="tag" x="712" y="98">abort</text>
+  <rect class="box" x="740" y="80" width="120" height="52" rx="6"/>
+  <text class="head" x="800" y="111">ABORTED</text>
+  <text class="key" x="712" y="252">a timeout here</text>
+  <text class="key" x="712" y="268">alerts and retries</text>
+</svg>

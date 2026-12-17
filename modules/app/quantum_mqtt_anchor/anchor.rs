@@ -217,6 +217,10 @@ pub struct Anchor {
     hold: [u8; HOLD_MAX],
     hold_len: usize,
     ctrl_buf: [u8; CTRL_BUF],
+    /// Each worker's EXPORT_BEGIN read ahead of responses it counted,
+    /// kept until they are counted here (`handle_ctrl`). Length 0 = none.
+    export_held: [[u8; CTRL_BUF]; 2],
+    export_held_len: [u16; 2],
     wrap_buf: [u8; WRAP_MAX],
     mon_buf: [u8; 192],
     // Accounting.
@@ -392,6 +396,7 @@ pub fn init(a: &mut Anchor) {
     a.worker_loss_ms = 0;
     a.replay_bytes = 0;
     a.lost = [0; 2];
+    a.export_held_len = [0; 2];
     a.coord_conns = [0; CONN_ID_SPACE / 8];
     a.watch = ConnWatch::new();
     a.coord_close = [0; COORD_CLOSE_SLOTS];
@@ -1359,14 +1364,14 @@ unsafe fn refuse(a: &mut Anchor, sys: &SyscallTable, conn: u16, status: &[u8]) {
 /// Move every connection bound to the default worker onto the other
 /// one, and bind new connections there from now on. Returns how many
 /// connections the swap started for; `None` when no swap could start
-/// (one in flight, or no standby wired).
+/// (one in flight, no standby wired, or the standby lost).
 ///
 /// # Safety
 /// `sys` must be the live kernel syscall table.
 pub unsafe fn start_swap(a: &mut Anchor, sys: &SyscallTable, now: u64) -> Option<u32> {
     let from = usize::from(a.default_worker);
     let to = 1 - from;
-    if a.swap_pending != 0 || !standby_wired(a, to) {
+    if a.swap_pending != 0 || !standby_wired(a, to) || a.lost[to] != 0 {
         return None;
     }
     a.default_worker = to as u8;
@@ -1623,35 +1628,101 @@ unsafe fn relay(a: &mut Anchor, sys: &SyscallTable, w: usize, mt: u8, n: usize) 
     }
 }
 
-/// Drain worker `w`'s control channel. Its response channel is drained
-/// first by the composite, and only read here when it polls empty, so
-/// everything the worker emitted before DRAINED has reached the client
-/// side and been counted before its export is admitted.
+/// Whether a production from worker `w` waits for that worker's answer on
+/// control: the REANCHORED of an import, or the RESUMED of a handoff or an
+/// adoption, whose epoch the production already carries.
+pub fn awaits_answer(a: &Anchor, w: usize, frame: &[u8]) -> bool {
+    let Some(h) = decode_production(frame) else {
+        return false;
+    };
+    let conn = conn_of_sid(a, &h.session_id);
+    if let Some(imp) = gate_seat(a, conn).and_then(|i| a.gates[i].reanchor) {
+        if imp.conn.session_id == h.session_id
+            && imp.new_epoch == h.epoch
+            && usize::from(imp.conn.worker) & 1 == w
+        {
+            return true;
+        }
+    }
+    let c = &a.conns[usize::from(conn)];
+    taking_over(c, w)
+        && a.lost[w] == 0
+        && c.session_id == h.session_id
+        && h.epoch == c.epoch.wrapping_add(1)
+}
+
+/// Whether something worker `w` sent before its EXPORT_BEGIN may still be
+/// uncounted: a response on its channel, or the one `held` by the
+/// composite. A held production that waits for an answer behind the
+/// export was sent after it, as was everything behind that production, so
+/// it keeps nothing waiting.
+unsafe fn responses_owed(
+    a: &Anchor,
+    sys: &SyscallTable,
+    w: usize,
+    held: Option<(usize, &[u8])>,
+) -> bool {
+    if let Some((hw, frame)) = held {
+        if hw == w {
+            return !awaits_answer(a, w, frame);
+        }
+    }
+    if a.resp_in[w] < 0 {
+        return false;
+    }
+    let rp = (sys.channel_poll)(a.resp_in[w], 0x01);
+    rp > 0 && (rp as u32 & 0x01) != 0
+}
+
+/// Drain worker `w`'s control channel. `held` is the response the
+/// composite could not place and the worker it came from.
+///
+/// An EXPORT_BEGIN carries the worker's count of what it sent, so it (and
+/// all behind it) waits until everything the worker emitted before it has
+/// been counted here. Nothing else waits for responses: a response can be
+/// waiting for the very answer this reads.
 ///
 /// # Safety
 /// `sys` must be the live kernel syscall table.
-pub unsafe fn handle_ctrl(a: &mut Anchor, sys: &SyscallTable, w: usize, now: u64) -> u32 {
+pub unsafe fn handle_ctrl(
+    a: &mut Anchor,
+    sys: &SyscallTable,
+    w: usize,
+    held: Option<(usize, &[u8])>,
+    now: u64,
+) -> u32 {
     let ch = a.ctrl_in[w];
     if ch < 0 {
         return 0;
     }
     let mut worked = 0u32;
     for _ in 0..32 {
-        if a.resp_in[w] >= 0 {
-            let rp = (sys.channel_poll)(a.resp_in[w], 0x01);
-            if rp > 0 && (rp as u32 & 0x01) != 0 {
+        let (mt, plen) = if a.export_held_len[w] != 0 {
+            if responses_owed(a, sys, w, held) {
                 break;
             }
-        }
-        let poll = (sys.channel_poll)(ch, 0x01);
-        if poll <= 0 || (poll as u32 & 0x01) == 0 {
-            break;
-        }
-        let (mt, plen) = {
+            let n = a.export_held_len[w];
+            a.export_held_len[w] = 0;
+            a.ctrl_buf = a.export_held[w];
+            (sc::CMD_SC_EXPORT_BEGIN, n)
+        } else {
+            let poll = (sys.channel_poll)(ch, 0x01);
+            if poll <= 0 || (poll as u32 & 0x01) == 0 {
+                break;
+            }
             let mut buf = [0u8; CTRL_BUF];
-            let r = wire::channel_read_msg(sys, ch, &mut buf);
+            let (mt, plen) = wire::channel_read_msg(sys, ch, &mut buf);
             a.ctrl_buf = buf;
-            r
+            if mt == sc::CMD_SC_EXPORT_BEGIN
+                && plen != 0
+                && usize::from(plen) <= CTRL_BUF
+                && responses_owed(a, sys, w, held)
+            {
+                a.export_held[w] = buf;
+                a.export_held_len[w] = plen;
+                break;
+            }
+            (mt, plen)
         };
         worked += 1;
         let n = plen as usize;
@@ -2293,31 +2364,12 @@ pub unsafe fn production_step(
         return ProductionStep::Done;
     };
     let conn = conn_of_sid(a, &h.session_id);
-    // The worker re-offers right after its REANCHORED, which this step
-    // reads only after the responses: a re-offer at the epoch the import
-    // claims is held until the answer makes it the connection's.
-    if let Some(i) = gate_seat(a, conn) {
-        if let Some(imp) = a.gates[i].reanchor {
-            if imp.conn.session_id == h.session_id
-                && imp.new_epoch == h.epoch
-                && usize::from(imp.conn.worker) & 1 == w
-            {
-                return ProductionStep::Hold;
-            }
-        }
-    }
-    {
-        // The same for the worker a handoff or an adoption moves the
-        // session to: its productions at the next epoch wait for its
-        // RESUMED.
-        let c = &a.conns[usize::from(conn)];
-        if taking_over(c, w)
-            && a.lost[w] == 0
-            && c.session_id == h.session_id
-            && h.epoch == c.epoch.wrapping_add(1)
-        {
-            return ProductionStep::Hold;
-        }
+    // The worker sends right after its REANCHORED or RESUMED, which this
+    // step reads only after the responses: what it sends at the epoch
+    // that answer claims is held until the answer makes it the
+    // connection's.
+    if awaits_answer(a, w, frame) {
+        return ProductionStep::Hold;
     }
     if !response_admitted(a, w, conn) {
         return ProductionStep::Done;

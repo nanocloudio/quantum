@@ -44,6 +44,8 @@ struct KGroupMember {
     conn_id: u16,
     meta_len: u16,
     assign_len: u16,
+    /// Its assignment was decided here and has not applied from the log.
+    unlogged: u8,
     id: [u8; KG_NAME],
     meta: [u8; KG_META],
     assign: [u8; KG_META],
@@ -57,6 +59,7 @@ impl KGroupMember {
             conn_id: 0,
             meta_len: 0,
             assign_len: 0,
+            unlogged: 0,
             id: [0; KG_NAME],
             meta: [0; KG_META],
             assign: [0; KG_META],
@@ -73,6 +76,8 @@ struct KGroup {
     /// The raft partition its records came from, plus one (0 = none yet).
     raft_part: u8,
     generation: i32,
+    /// The highest generation the log holds for it.
+    logged: i32,
     member_seq: u32,
     name: [u8; KG_NAME],
     proto: [u8; 16],
@@ -87,6 +92,7 @@ impl KGroup {
             proto_len: 0,
             raft_part: 0,
             generation: 0,
+            logged: 0,
             member_seq: 0,
             name: [0; KG_NAME],
             proto: [0; 16],
@@ -218,9 +224,15 @@ fn leader_idx(g: &KGroup) -> Option<usize> {
 }
 
 #[cfg(feature = "kafka")]
-pub fn offset_store(s: &mut Consumers, group: &[u8], topic: &[u8], partition: u16, offset: i64) {
+pub fn offset_store(
+    s: &mut Consumers,
+    group: &[u8],
+    topic: &[u8],
+    partition: u16,
+    offset: i64,
+) -> bool {
     if group.len() > KG_NAME || topic.len() > KAFKA_MAX_TOPIC {
-        return;
+        return false;
     }
     for i in 0..KOFFSETS {
         let o = &s.offsets[i];
@@ -230,7 +242,7 @@ pub fn offset_store(s: &mut Consumers, group: &[u8], topic: &[u8], partition: u1
             && &o.topic[..o.topic_len as usize] == topic
         {
             s.offsets[i].offset = offset;
-            return;
+            return true;
         }
     }
     for i in 0..KOFFSETS {
@@ -243,9 +255,10 @@ pub fn offset_store(s: &mut Consumers, group: &[u8], topic: &[u8], partition: u1
             o.offset = offset;
             o.group[..group.len()].copy_from_slice(group);
             o.topic[..topic.len()].copy_from_slice(topic);
-            return;
+            return true;
         }
     }
+    false
 }
 
 #[cfg(feature = "kafka")]
@@ -396,6 +409,9 @@ pub fn group_generation_raise(s: &mut Consumers, name: &[u8], generation: i32) -
     if generation > s.groups[gi].generation {
         s.groups[gi].generation = generation;
     }
+    if generation > s.groups[gi].logged {
+        s.groups[gi].logged = generation;
+    }
     true
 }
 
@@ -421,6 +437,22 @@ pub fn group_generation(s: &Consumers, gi: usize) -> i32 {
     } else {
         0
     }
+}
+
+/// The highest generation of group `gi` the log holds.
+#[cfg(feature = "kafka")]
+pub fn generation_logged(s: &Consumers, gi: usize) -> i32 {
+    s.groups.get(gi).map_or(0, |g| g.logged)
+}
+
+/// Whether member `mi`'s assignment was decided here and the log does not
+/// hold it yet.
+#[cfg(feature = "kafka")]
+pub fn assignment_unlogged(s: &Consumers, gi: usize, mi: usize) -> bool {
+    s.groups
+        .get(gi)
+        .and_then(|g| g.members.get(mi))
+        .is_some_and(|m| m.active == 1 && m.unlogged != 0)
 }
 
 #[cfg(feature = "kafka")]
@@ -582,6 +614,14 @@ pub fn member_restore(s: &mut Consumers, name: &[u8], id: &[u8], assign: &[u8]) 
     };
     let al = assign.len().min(KG_META);
     let m = &mut s.groups[gi].members[mi];
+    if m.unlogged != 0 {
+        // Decided here since: an older record must not undo it, and its own
+        // settles it.
+        if m.assign[..usize::from(m.assign_len)] == assign[..al] {
+            m.unlogged = 0;
+        }
+        return true;
+    }
     m.assign[..al].copy_from_slice(&assign[..al]);
     m.assign_len = al as u16;
     true
@@ -615,6 +655,7 @@ pub fn member_set_assignment(s: &mut Consumers, gi: usize, id: &[u8], assign: &[
     let n = assign.len().min(KG_META);
     s.groups[gi].members[mi].assign_len = n as u16;
     s.groups[gi].members[mi].assign[..n].copy_from_slice(&assign[..n]);
+    s.groups[gi].members[mi].unlogged = 1;
     true
 }
 
@@ -631,28 +672,6 @@ pub fn member_leave(s: &mut Consumers, gi: usize, mi: usize) {
         s.groups[gi].active = 0;
     }
 }
-
-/// Slot `i`'s committed offset, if it holds one for this
-/// (group, topic). Lets a caller walk `0..OFFSET_SLOTS` to enumerate a
-/// topic's committed partitions without borrowing the table.
-#[cfg(feature = "kafka")]
-pub fn offset_at(s: &Consumers, i: usize, group: &[u8], topic: &[u8]) -> Option<(u16, i64)> {
-    if i >= KOFFSETS {
-        return None;
-    }
-    let o = &s.offsets[i];
-    if o.active != 1
-        || &o.group[..o.group_len as usize] != group
-        || &o.topic[..o.topic_len as usize] != topic
-    {
-        return None;
-    }
-    Some((o.partition, o.offset))
-}
-
-/// Slot count for `offset_at` walks.
-#[cfg(feature = "kafka")]
-pub const OFFSET_SLOTS: usize = KOFFSETS;
 
 // ── AMQP push consumers ─────────────────────────────────────────────
 

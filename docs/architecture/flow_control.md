@@ -360,4 +360,17 @@ for the module boundaries.
 
 - The telemetry ring carries credit headroom, queue depths, and per-protocol backpressure signal counts.
 
+## Publishes wait for apply
 
+Consensus keeps the last 64 committed entries in memory for apply. Past
+that, each is read back from the log one at a time, several times slower
+than clients can add them, and a node that fell that far behind would stay
+there. So `session_processor` takes no MQTT PUBLISH while apply is more than
+64 entries behind the last index this node was given, until it is within 16
+(`modules/common/cores/apply_lag_core.rs`; `awaits=` counts the steps). The
+packets stay in the codec's channel and the client's TCP window fills.
+Acknowledgements ahead of them are still taken.
+
+This holds only while apply is moving. A partition that has applied nothing
+for 250 ms is stalled, not behind, and does not hold up the clients of the
+others. Kafka and AMQP publishes are not held back this way.

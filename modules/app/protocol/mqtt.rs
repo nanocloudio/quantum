@@ -581,6 +581,7 @@ fn encode_varint(buf: &mut [u8], mut val: u32) -> usize {
 
 // ── MQTT 5 property block ────────────────────────────────────────────────
 
+const PROP_SUBSCRIPTION_ID: u8 = 0x0B;
 const PROP_SESSION_EXPIRY_INTERVAL: u8 = 0x11;
 const PROP_ASSIGNED_CLIENT_ID: u8 = 0x12;
 const PROP_AUTHENTICATION_METHOD: u8 = 0x15;
@@ -602,6 +603,9 @@ struct Mqtt5Props {
     receive_maximum: Option<u16>,
     will_delay_s: u32,
     auth_method: bool,
+    /// A SUBSCRIBE's Subscription Identifier; `Some(0)` is a protocol error,
+    /// as are two.
+    subscription_id: Option<u32>,
 }
 
 /// The length of the value of property `id` at the front of `b` (MQTT 5
@@ -618,7 +622,7 @@ fn prop_value_len(id: u8, b: &[u8]) -> Option<usize> {
         | PROP_SESSION_EXPIRY_INTERVAL
         | PROP_WILL_DELAY_INTERVAL
         | PROP_MAXIMUM_PACKET_SIZE => 4,
-        0x0B => match decode_varint(b) {
+        PROP_SUBSCRIPTION_ID => match decode_varint(b) {
             (_, 0) => return None,
             (_, n) => n,
         },
@@ -668,6 +672,11 @@ fn parse_properties(buf: &[u8]) -> Option<(Mqtt5Props, usize)> {
             PROP_TOPIC_ALIAS => props.topic_alias = two(),
             PROP_TOPIC_ALIAS_MAXIMUM => props.topic_alias_maximum = two().unwrap_or(0),
             PROP_AUTHENTICATION_METHOD => props.auth_method = true,
+            PROP_SUBSCRIPTION_ID => {
+                let again = props.subscription_id.is_some();
+                let id = if again { 0 } else { decode_varint(v).0 };
+                props.subscription_id = Some(id);
+            }
             _ => {}
         }
     })?;
@@ -1038,34 +1047,6 @@ fn connack_code_v3(reason: u8) -> u8 {
     }
 }
 
-/// Length-of-block parser for the self-delimiting user_props format
-/// (`[count:u8][per prop: key_len BE, key, val_len BE, val]`). Returns
-/// `None` on malformed bytes; the encoder treats malformed as
-/// "no user_props".
-fn user_props_block_len(buf: &[u8]) -> Option<usize> {
-    if buf.is_empty() {
-        return None;
-    }
-    let count = buf[0] as usize;
-    let mut off = 1usize;
-    for _ in 0..count {
-        if off + 2 > buf.len() {
-            return None;
-        }
-        let klen = u16::from_be_bytes([buf[off], buf[off + 1]]) as usize;
-        off += 2 + klen;
-        if off + 2 > buf.len() {
-            return None;
-        }
-        let vlen = u16::from_be_bytes([buf[off], buf[off + 1]]) as usize;
-        off += 2 + vlen;
-        if off > buf.len() {
-            return None;
-        }
-    }
-    Some(off)
-}
-
 /// Encode a PUBLISH frame for an MQTT 5 subscriber, optionally
 /// substituting the topic with a cached `TopicAlias` property.
 ///
@@ -1114,13 +1095,29 @@ fn encode_mqtt5_publish_with_alias(
         &[]
     };
     let up_off = cur;
-    let up_len = user_props_block_len(&body[up_off..]).unwrap_or(0);
+    let up_len = wire::user_props_block_len(&body[up_off..]).unwrap_or(0);
     let payload_off = up_off + up_len;
     if payload_off > body.len() {
         return 0;
     }
     let payload_len = body.len() - payload_off;
-    let up_count = if up_len > 0 { body[up_off] as usize } else { 0 };
+    let head = if up_len > 0 { body[up_off] } else { 0 };
+    let up_count = usize::from(head & wire::PROPS_COUNT);
+    // `[head][sub_id LE]`, then the properties themselves.
+    let up_first = up_off + wire::props_head_len(head);
+    let mut id_prop = [PROP_SUBSCRIPTION_ID, 0, 0, 0, 0];
+    let id_prop: &[u8] = if head & wire::PROPS_SUB_ID != 0 {
+        let id = u32::from_le_bytes([
+            body[up_off + 1],
+            body[up_off + 2],
+            body[up_off + 3],
+            body[up_off + 4],
+        ]);
+        let n = encode_varint(&mut id_prop[1..], id);
+        &id_prop[..1 + n]
+    } else {
+        &[]
+    };
 
     // Topic alias decision.
     let (alias_id, send_full_topic) = if sub_topic_alias_max == 0 || topic_len == 0 {
@@ -1175,17 +1172,16 @@ fn encode_mqtt5_publish_with_alias(
     // per pair (count byte at offset 0), so we just need to write
     // 0x26 before each pair while iterating.
     let user_prop_bytes_total: usize = if up_count > 0 {
-        // up_len includes the 1-byte count; properties bytes = up_len - 1.
         // Plus 1 extra id byte (0x26) per pair.
-        (up_len - 1) + up_count
+        (payload_off - up_first) + up_count
     } else {
         0
     };
 
-    // Properties block: optional TopicAlias property (id=0x23, u16 BE)
-    // + zero or more UserProperty entries (id=0x26).
+    // Properties block: optional TopicAlias property (id=0x23, u16 BE),
+    // optional Subscription Identifier (id=0x0B, varint), zero or more UserProperty entries (id=0x26).
     let alias_bytes_total = if alias_id > 0 { 3 } else { 0 };
-    let props_len = alias_bytes_total + user_prop_bytes_total;
+    let props_len = alias_bytes_total + id_prop.len() + user_prop_bytes_total;
     let mut props_vbuf = [0u8; 4];
     let props_vlen = encode_varint(&mut props_vbuf, props_len as u32);
     if props_vlen == 0 {
@@ -1233,11 +1229,13 @@ fn encode_mqtt5_publish_with_alias(
         out[p + 1..p + 3].copy_from_slice(&alias_id.to_be_bytes());
         p += 3;
     }
+    out[p..p + id_prop.len()].copy_from_slice(id_prop);
+    p += id_prop.len();
     // UserProperty entries (each prepended with id=0x26). The
     // user_props_block in `body` already has [klen BE][k][vlen BE][v]
-    // per pair right after the count byte at `up_off`.
+    // per pair, from `up_first`.
     if up_count > 0 {
-        let mut up_cur = up_off + 1; // skip count byte
+        let mut up_cur = up_first;
         for _ in 0..up_count {
             // Each pair: klen + key + vlen + val.
             let klen = u16::from_be_bytes([body[up_cur], body[up_cur + 1]]) as usize;
@@ -1285,7 +1283,7 @@ fn strip_user_props_for_v311(out: &mut [u8], flags: u8, body: &[u8]) -> usize {
     } else {
         &[]
     };
-    let up_len = user_props_block_len(&body[cur..]).unwrap_or(0);
+    let up_len = wire::user_props_block_len(&body[cur..]).unwrap_or(0);
     let payload_off = cur + up_len;
     if payload_off > body.len() {
         return 0;
@@ -1717,6 +1715,10 @@ unsafe fn take_packet(s: &mut Mqtt, sys: &SyscallTable, ci: usize, head: u8, bod
                 let Some(p) = c.props() else {
                     return MALFORMED;
                 };
+                if p.subscription_id.is_some() {
+                    // A server's to send, never a client's (§3.3.4).
+                    return PROTOCOL;
+                }
                 alias = p.topic_alias;
                 up_len = extract_user_props_block(at, &mut up_buf);
             }
@@ -1752,30 +1754,49 @@ unsafe fn take_packet(s: &mut Mqtt, sys: &SyscallTable, ci: usize, head: u8, bod
                 Some(v) => v,
                 None => return MALFORMED,
             };
-            if version >= 5 && c.props().is_none() {
-                return MALFORMED;
+            let mut sub_id = 0;
+            if version >= 5 {
+                let Some(p) = c.props() else {
+                    return MALFORMED;
+                };
+                if pkt_type == PKT_SUBSCRIBE {
+                    match p.subscription_id {
+                        Some(0) => return PROTOCOL,
+                        Some(id) => sub_id = id,
+                        None => {}
+                    }
+                }
             }
             if c.b.is_empty() {
                 return PROTOCOL;
             }
-            // [packet_id BE] then [qos][filter_len BE][filter].
+            // [packet_id BE] then [options][sub_id LE][filter_len BE][filter],
+            // the identifier only with `SUB_HAS_ID` on the options.
             env.put(&packet_id.to_be_bytes());
             while !c.b.is_empty() {
                 let Some(filter) = c.field() else {
                     return MALFORMED;
                 };
-                let mut qos = 0;
+                let mut options = 0;
                 if pkt_type == PKT_SUBSCRIBE {
                     // MQTT 5 has three more options, and two reserved bits.
                     let reserved = if version >= 5 { 0xC0 } else { 0xFC };
                     match c.u8() {
                         Some(o) if o & reserved == 0 && o & 0x03 != 3 && o & 0x30 != 0x30 => {
-                            qos = o & 0x03;
+                            options = o;
                         }
                         _ => return MALFORMED,
                     }
                 }
-                env.put(&[qos]);
+                if options & wire::SUB_NO_LOCAL != 0 && filter.starts_with(b"$share/") {
+                    return PROTOCOL; // §3.8.3.1
+                }
+                if sub_id != 0 {
+                    env.put(&[options | wire::SUB_HAS_ID]);
+                    env.put(&sub_id.to_le_bytes());
+                } else {
+                    env.put(&[options]);
+                }
                 env.field(filter);
             }
         }

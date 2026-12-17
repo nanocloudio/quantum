@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="400" viewBox="0 0 920 400"
+     role="img" aria-labelledby="t d"
+     font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
+  <title id="t">From proposal to acknowledgement</title>
+  <desc id="d">1: session_processor proposes to consensus, across cores. 2: consensus appends the entry to durability, which fsyncs it, one entry at a time or in a group. 3: durability reports the quorum durable and consensus commits. The path then forks, across cores again. 4: the committed entry goes to session_processor, which applies it. 5: the durable horizon goes to flow. 6: flow completes the acknowledgement and session_processor sends it to the client.</desc>
+  <style>
+    /* Diagram palette. Every diagram paints its own white background (.bg), so it reads the same
+       on any page and in any viewer. Text is one neutral ink; each box's border is a deeper shade
+       of its own fill; colour otherwise lives in fills, lines and marks. */
+
+    .bg    { fill: #ffffff; }
+
+    /* Text */
+    .band, .lab, .labr, .name, .corename, .head, .headl, .headr, .sub, .note, .cell,
+    .key, .keyr, .tag, .tagl, .chip, .btn, .btnl, .targets { fill: #1f2328; }
+    .band, .lab, .labr { font-size: 11px; letter-spacing: 2.2px; }
+    .band  { text-anchor: middle; }
+    .lab   { text-anchor: start; }
+    .labr  { text-anchor: end; }
+    .name, .corename { font-size: 14px; font-weight: 600; letter-spacing: .5px; text-anchor: middle; }
+    .head, .headl, .headr { font-size: 12.5px; font-weight: 600; }
+    .head  { text-anchor: middle; }
+    .headl { text-anchor: start; }
+    .headr { text-anchor: end; font-weight: 400; }
+    .sub   { font-size: 11.5px; text-anchor: middle; }
+    .note  { font-size: 12px; text-anchor: middle; }
+    .cell  { font-size: 12.5px; text-anchor: middle; }
+    .key, .keyr { font-size: 12px; }
+    .key   { text-anchor: start; }
+    .keyr  { text-anchor: end; }
+    .tag, .tagl { font-size: 11px; }
+    .tag   { text-anchor: middle; }
+    .tagl  { text-anchor: start; }
+    .chip  { font-size: 10.5px; font-weight: 600; letter-spacing: 1px; text-anchor: middle; }
+    .btn, .btnl { font-size: 12.5px; font-weight: 600; text-anchor: middle; }
+    .targets { font-size: 12px; text-anchor: middle; }
+    .mono, .targets { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+    /* Primary: neutrals and the accent */
+    .box   { fill: #ffffff; stroke: #8c959f; }
+    .core  { fill: #eaf5ff; stroke: #54aeff; }
+    .frame { fill: none; stroke: #1f2328; stroke-width: 1.4; }
+    .plat  { fill: none; stroke: #1f2328; stroke-dasharray: 4 3; }
+    .wire  { fill: none; stroke: #6e7781; stroke-width: 1.4; }
+    .live  { fill: none; stroke: #0969da; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .fail  { fill: none; stroke: #6e7781; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .rule  { fill: none; stroke: #d1d9e0; }
+    .lead  { fill: none; stroke: #afb8c1; }
+    .gut   { fill: #8c959f; }
+    .add   { fill: #eaeef2; }
+    .dot   { fill: #8c959f; }
+    .dotl  { fill: #0969da; }
+    .ring  { fill: none; stroke: #6e7781; stroke-width: 1.2; }
+    .arrow { fill: #6e7781; }
+    .arrowl { fill: #0969da; }
+
+    /* Secondary: hues for colour-coding categories. -box is a tinted fill with a matching edge;
+       -soft is a paler box that nests inside its -box; -line is a stroke, combined with .wire,
+       .live or .frame; -mark fills dots, gutters and arrowheads. */
+    .teal-box   { fill: #d3f0e9; stroke: #4ac2ae; } .teal-soft   { fill: #f3fbf9; stroke: #4ac2ae; } .teal-line   { stroke: #13897b; } .teal-mark   { fill: #13897b; }
+    .green-box  { fill: #d7f2de; stroke: #4ac26b; } .green-soft  { fill: #f4fbf6; stroke: #4ac26b; } .green-line  { stroke: #1a7f37; } .green-mark  { fill: #1a7f37; }
+    .amber-box  { fill: #fbefc0; stroke: #d4a72c; } .amber-soft  { fill: #fefbec; stroke: #d4a72c; } .amber-line  { stroke: #9a6700; } .amber-mark  { fill: #9a6700; }
+    .orange-box { fill: #fbe4d2; stroke: #fb8f44; } .orange-soft { fill: #fef8f2; stroke: #fb8f44; } .orange-line { stroke: #bc4c00; } .orange-mark { fill: #bc4c00; }
+    .red-box    { fill: #fbdcda; stroke: #ff8182; } .red-soft    { fill: #fef6f5; stroke: #ff8182; } .red-line    { stroke: #cf222e; } .red-mark    { fill: #cf222e; }
+    .pink-box   { fill: #f9dcec; stroke: #ff80c8; } .pink-soft   { fill: #fef6fa; stroke: #ff80c8; } .pink-line   { stroke: #bf3989; } .pink-mark   { fill: #bf3989; }
+    .purple-box { fill: #e9e0fb; stroke: #c297ff; } .purple-soft { fill: #f9f6fe; stroke: #c297ff; } .purple-line { stroke: #8250df; } .purple-mark { fill: #8250df; }
+
+    /* High contrast: darker ink, edges and lines; fills unchanged. */
+    @media (prefers-contrast: more) {
+      .band, .lab, .labr, .name, .corename, .head, .headl, .headr, .sub, .note, .cell,
+      .key, .keyr, .tag, .tagl, .chip, .btn, .btnl, .targets { fill: #000000; }
+      .box, .core, .frame, .plat, .wire, .fail, .ring, .lead,
+      .teal-box, .green-box, .amber-box, .orange-box, .red-box, .pink-box, .purple-box,
+      .teal-soft, .green-soft, .amber-soft, .orange-soft, .red-soft, .pink-soft, .purple-soft { stroke: #24292f; }
+      .live  { stroke: #023b95; }
+      .rule  { stroke: #59636e; }
+      .gut, .dot, .arrow { fill: #24292f; }
+      .dotl, .arrowl { fill: #023b95; }
+    }
+  </style>
+  <rect class="bg" width="100%" height="100%"/>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrow" d="M0 1 L9 5 L0 9 z"/></marker>
+    <marker id="al" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowl" d="M0 1 L9 5 L0 9 z"/></marker>
+  </defs>
+  <rect class="frame" x="40" y="40" width="440" height="280" rx="12"/>
+  <text class="lab" x="60" y="64">CORE 3 · APPLY</text>
+  <rect class="frame" x="600" y="40" width="280" height="280" rx="12"/>
+  <text class="lab" x="620" y="64">CORE 1 · CONSENSUS</text>
+  <rect class="box" x="60" y="84" width="190" height="216" rx="6"/>
+  <text class="name" x="155" y="174.5">SESSION_PROCESSOR</text>
+  <text class="sub" x="155" y="192.5">proposes</text>
+  <text class="sub" x="155" y="207.5">applies</text>
+  <text class="sub" x="155" y="222.5">answers the client</text>
+  <rect class="box" x="340" y="236" width="120" height="64" rx="6"/>
+  <text class="name" x="400" y="265.5">FLOW</text>
+  <text class="sub" x="400" y="283.5">pairs ack and proof</text>
+  <rect class="core" x="620" y="84" width="240" height="96" rx="6"/>
+  <text class="corename" x="740" y="122">CONSENSUS</text>
+  <text class="sub" x="740" y="140">replicates · commits</text>
+  <text class="sub" x="740" y="155">orders the apply</text>
+  <rect class="box" x="620" y="236" width="240" height="64" rx="6"/>
+  <text class="name" x="740" y="265.5">DURABILITY</text>
+  <text class="sub" x="740" y="283.5">fsync · quorum proof</text>
+  <path class="wire" d="M250 108 L620 108" marker-end="url(#a)"/>
+  <text class="tag mono" x="540" y="100">proposals</text>
+  <rect class="core" x="531" y="115" width="18" height="18" rx="9"/>
+  <text class="chip" x="540.5" y="128">1</text>
+  <path class="wire" d="M720 180 L720 236" marker-end="url(#a)"/>
+  <text class="keyr mono" x="694" y="212">append</text>
+  <rect class="core" x="697" y="199" width="18" height="18" rx="9"/>
+  <text class="chip" x="706.5" y="212">2</text>
+  <path class="wire" d="M770 236 L770 180" marker-end="url(#a)"/>
+  <rect class="core" x="776" y="199" width="18" height="18" rx="9"/>
+  <text class="chip" x="785.5" y="212">3</text>
+  <text class="key mono" x="798" y="212">durable</text>
+  <path class="wire" d="M620 158 L250 158" marker-end="url(#a)"/>
+  <text class="tag mono" x="540" y="150">committed</text>
+  <rect class="core" x="531" y="165" width="18" height="18" rx="9"/>
+  <text class="chip" x="540.5" y="178">4</text>
+  <path class="wire" d="M640 180 L640 206 L400 206 L400 236" marker-end="url(#a)"/>
+  <text class="tag mono" x="540" y="198">horizon</text>
+  <rect class="core" x="531" y="213" width="18" height="18" rx="9"/>
+  <text class="chip" x="540.5" y="226">5</text>
+  <path class="wire" d="M340 268 L250 268" marker-end="url(#a)"/>
+  <text class="tag mono" x="295" y="260">ack_out</text>
+  <rect class="core" x="286" y="275" width="18" height="18" rx="9"/>
+  <text class="chip" x="295.5" y="288">6</text>
+  <text class="note" x="460" y="352">The fork is after the commit: steps 4 and 5 arrive in either order.</text>
+  <text class="note" x="460" y="372">An operation is complete only when its entry is both acknowledged and applied.</text>
+</svg>

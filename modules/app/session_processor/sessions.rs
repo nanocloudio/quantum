@@ -851,6 +851,13 @@ pub fn orphaned(s: &Sessions, si: usize, self_id: u8, now: u64, after_ms: u64) -
     })
 }
 
+/// The node the session's client last connected through.
+pub fn origin(s: &Sessions, si: usize) -> u8 {
+    s.slots
+        .get(si)
+        .map_or(super::wire::PRODUCE_ORIGIN_NONE, |x| x.origin)
+}
+
 pub fn note_end_proposed(s: &mut Sessions, si: usize, now: u64) {
     if let Some(x) = s.slots.get_mut(si) {
         x.end_proposed_ms = now.max(1);

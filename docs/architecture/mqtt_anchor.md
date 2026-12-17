@@ -42,8 +42,11 @@ anchor is not a second MQTT database.
 While a worker is attached, every envelope the anchor hands it is
 wrapped in `MSG_ANCHOR_DELIVERY` (`wire.rs`):
 
-    [conn_id:u16 LE][session_id:16][session_epoch:u32 LE]
-    [delivery_id:u64 LE][inner_msg_type:u8][inner payload after conn_id]
+<p align="center">
+  <img src="../diagrams/delivery-envelope.svg"
+       alt="conn_id u16 at byte 0, session_id 16 bytes at 2, session_epoch u32 at 18, delivery_id u64 at 22, inner_msg_type u8 at 30, then the inner payload after its conn_id at 31. Little-endian."
+       width="920">
+</p>
 
 The delivery id is assigned when the frame is first taken from the
 client. A refused write keeps its id (the counter advances only when the

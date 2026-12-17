@@ -1,0 +1,239 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="770" viewBox="0 0 920 770"
+     role="img" aria-labelledby="t d"
+     font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
+  <title id="t">The QSS1 record</title>
+  <desc id="d">A 75-byte fixed part: magic QSS1, session_id, epoch, source_site, export_seq, tenant, stream_hash, generation, slot, shard, protocol, keep_alive_ms, next_msg_id, session_expiry_s and receive_maximum. Then flags and the Will, with its topic and payload. Then three counted lists: subscriptions, in-flight entries of 36 bytes, and owed deliveries with their PUBLISH bodies. Then the handoff tail and a crc32.</desc>
+  <style>
+    /* Diagram palette. Every diagram paints its own white background (.bg), so it reads the same
+       on any page and in any viewer. Text is one neutral ink; each box's border is a deeper shade
+       of its own fill; colour otherwise lives in fills, lines and marks. */
+
+    .bg    { fill: #ffffff; }
+
+    /* Text */
+    .band, .lab, .labr, .name, .corename, .head, .headl, .headr, .sub, .note, .cell,
+    .key, .keyr, .tag, .tagl, .chip, .btn, .btnl, .targets { fill: #1f2328; }
+    .band, .lab, .labr { font-size: 11px; letter-spacing: 2.2px; }
+    .band  { text-anchor: middle; }
+    .lab   { text-anchor: start; }
+    .labr  { text-anchor: end; }
+    .name, .corename { font-size: 14px; font-weight: 600; letter-spacing: .5px; text-anchor: middle; }
+    .head, .headl, .headr { font-size: 12.5px; font-weight: 600; }
+    .head  { text-anchor: middle; }
+    .headl { text-anchor: start; }
+    .headr { text-anchor: end; font-weight: 400; }
+    .sub   { font-size: 11.5px; text-anchor: middle; }
+    .note  { font-size: 12px; text-anchor: middle; }
+    .cell  { font-size: 12.5px; text-anchor: middle; }
+    .key, .keyr { font-size: 12px; }
+    .key   { text-anchor: start; }
+    .keyr  { text-anchor: end; }
+    .tag, .tagl { font-size: 11px; }
+    .tag   { text-anchor: middle; }
+    .tagl  { text-anchor: start; }
+    .chip  { font-size: 10.5px; font-weight: 600; letter-spacing: 1px; text-anchor: middle; }
+    .btn, .btnl { font-size: 12.5px; font-weight: 600; text-anchor: middle; }
+    .targets { font-size: 12px; text-anchor: middle; }
+    .mono, .targets { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+    /* Primary: neutrals and the accent */
+    .box   { fill: #ffffff; stroke: #8c959f; }
+    .core  { fill: #eaf5ff; stroke: #54aeff; }
+    .frame { fill: none; stroke: #1f2328; stroke-width: 1.4; }
+    .plat  { fill: none; stroke: #1f2328; stroke-dasharray: 4 3; }
+    .wire  { fill: none; stroke: #6e7781; stroke-width: 1.4; }
+    .live  { fill: none; stroke: #0969da; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .fail  { fill: none; stroke: #6e7781; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .rule  { fill: none; stroke: #d1d9e0; }
+    .lead  { fill: none; stroke: #afb8c1; }
+    .gut   { fill: #8c959f; }
+    .add   { fill: #eaeef2; }
+    .dot   { fill: #8c959f; }
+    .dotl  { fill: #0969da; }
+    .ring  { fill: none; stroke: #6e7781; stroke-width: 1.2; }
+    .arrow { fill: #6e7781; }
+    .arrowl { fill: #0969da; }
+
+    /* Secondary: hues for colour-coding categories. -box is a tinted fill with a matching edge;
+       -soft is a paler box that nests inside its -box; -line is a stroke, combined with .wire,
+       .live or .frame; -mark fills dots, gutters and arrowheads. */
+    .teal-box   { fill: #d3f0e9; stroke: #4ac2ae; } .teal-soft   { fill: #f3fbf9; stroke: #4ac2ae; } .teal-line   { stroke: #13897b; } .teal-mark   { fill: #13897b; }
+    .green-box  { fill: #d7f2de; stroke: #4ac26b; } .green-soft  { fill: #f4fbf6; stroke: #4ac26b; } .green-line  { stroke: #1a7f37; } .green-mark  { fill: #1a7f37; }
+    .amber-box  { fill: #fbefc0; stroke: #d4a72c; } .amber-soft  { fill: #fefbec; stroke: #d4a72c; } .amber-line  { stroke: #9a6700; } .amber-mark  { fill: #9a6700; }
+    .orange-box { fill: #fbe4d2; stroke: #fb8f44; } .orange-soft { fill: #fef8f2; stroke: #fb8f44; } .orange-line { stroke: #bc4c00; } .orange-mark { fill: #bc4c00; }
+    .red-box    { fill: #fbdcda; stroke: #ff8182; } .red-soft    { fill: #fef6f5; stroke: #ff8182; } .red-line    { stroke: #cf222e; } .red-mark    { fill: #cf222e; }
+    .pink-box   { fill: #f9dcec; stroke: #ff80c8; } .pink-soft   { fill: #fef6fa; stroke: #ff80c8; } .pink-line   { stroke: #bf3989; } .pink-mark   { fill: #bf3989; }
+    .purple-box { fill: #e9e0fb; stroke: #c297ff; } .purple-soft { fill: #f9f6fe; stroke: #c297ff; } .purple-line { stroke: #8250df; } .purple-mark { fill: #8250df; }
+
+    /* High contrast: darker ink, edges and lines; fills unchanged. */
+    @media (prefers-contrast: more) {
+      .band, .lab, .labr, .name, .corename, .head, .headl, .headr, .sub, .note, .cell,
+      .key, .keyr, .tag, .tagl, .chip, .btn, .btnl, .targets { fill: #000000; }
+      .box, .core, .frame, .plat, .wire, .fail, .ring, .lead,
+      .teal-box, .green-box, .amber-box, .orange-box, .red-box, .pink-box, .purple-box,
+      .teal-soft, .green-soft, .amber-soft, .orange-soft, .red-soft, .pink-soft, .purple-soft { stroke: #24292f; }
+      .live  { stroke: #023b95; }
+      .rule  { stroke: #59636e; }
+      .gut, .dot, .arrow { fill: #24292f; }
+      .dotl, .arrowl { fill: #023b95; }
+    }
+  </style>
+  <rect class="bg" width="100%" height="100%"/>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrow" d="M0 1 L9 5 L0 9 z"/></marker>
+    <marker id="al" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowl" d="M0 1 L9 5 L0 9 z"/></marker>
+  </defs>
+  <text class="lab" x="40" y="38">IDENTITY</text>
+  <text class="headr" x="880" y="38">little-endian except where marked BE</text>
+  <rect class="box" x="40" y="50" width="100" height="52" rx="0"/>
+  <text class="head" x="90" y="72">magic</text>
+  <text class="cell mono" x="90" y="90">"QSS1"</text>
+  <text class="tagl mono" x="42" y="116">0</text>
+  <rect class="box" x="140" y="50" width="250" height="52" rx="0"/>
+  <text class="head" x="265" y="72">session_id</text>
+  <text class="cell mono" x="265" y="90">16 bytes</text>
+  <text class="tagl mono" x="142" y="116">4</text>
+  <rect class="box" x="390" y="50" width="100" height="52" rx="0"/>
+  <text class="head" x="440" y="72">epoch</text>
+  <text class="cell mono" x="440" y="90">u32</text>
+  <text class="tagl mono" x="392" y="116">20</text>
+  <rect class="box" x="490" y="50" width="120" height="52" rx="0"/>
+  <text class="head" x="550" y="72">source_site</text>
+  <text class="cell mono" x="550" y="90">u32</text>
+  <text class="tagl mono" x="492" y="116">24</text>
+  <rect class="box" x="610" y="50" width="170" height="52" rx="0"/>
+  <text class="head" x="695" y="72">export_seq</text>
+  <text class="cell mono" x="695" y="90">u64</text>
+  <text class="tagl mono" x="612" y="116">28</text>
+  <rect class="box" x="780" y="50" width="100" height="52" rx="0"/>
+  <text class="head" x="830" y="72">tenant</text>
+  <text class="cell mono" x="830" y="90">u32</text>
+  <text class="tagl mono" x="782" y="116">36</text>
+  <rect class="box" x="40" y="124" width="240" height="52" rx="0"/>
+  <text class="head" x="160" y="146">stream_hash</text>
+  <text class="cell mono" x="160" y="164">u64</text>
+  <text class="tagl mono" x="42" y="190">40</text>
+  <rect class="box" x="280" y="124" width="160" height="52" rx="0"/>
+  <text class="head" x="360" y="146">generation</text>
+  <text class="cell mono" x="360" y="164">u32</text>
+  <text class="tagl mono" x="282" y="190">48</text>
+  <rect class="box" x="440" y="124" width="160" height="52" rx="0"/>
+  <text class="head" x="520" y="146">slot</text>
+  <text class="cell mono" x="520" y="164">u32</text>
+  <text class="tagl mono" x="442" y="190">52</text>
+  <rect class="box" x="600" y="124" width="160" height="52" rx="0"/>
+  <text class="head" x="680" y="146">shard</text>
+  <text class="cell mono" x="680" y="164">u32</text>
+  <text class="tagl mono" x="602" y="190">56</text>
+  <rect class="box" x="760" y="124" width="120" height="52" rx="0"/>
+  <text class="head" x="820" y="146">protocol</text>
+  <text class="cell mono" x="820" y="164">u8</text>
+  <text class="tagl mono" x="762" y="190">60</text>
+  <text class="lab" x="40" y="222">SESSION</text>
+  <rect class="box" x="40" y="234" width="200" height="52" rx="0"/>
+  <text class="head" x="140" y="256">keep_alive_ms</text>
+  <text class="cell mono" x="140" y="274">u32</text>
+  <text class="tagl mono" x="42" y="300">61</text>
+  <rect class="box" x="240" y="234" width="200" height="52" rx="0"/>
+  <text class="head" x="340" y="256">next_msg_id</text>
+  <text class="cell mono" x="340" y="274">u32</text>
+  <text class="tagl mono" x="242" y="300">65</text>
+  <rect class="box" x="440" y="234" width="220" height="52" rx="0"/>
+  <text class="head" x="550" y="256">session_expiry_s</text>
+  <text class="cell mono" x="550" y="274">u32</text>
+  <text class="tagl mono" x="442" y="300">69</text>
+  <rect class="box" x="660" y="234" width="220" height="52" rx="0"/>
+  <text class="head" x="770" y="256">receive_maximum</text>
+  <text class="cell mono" x="770" y="274">u16</text>
+  <text class="tagl mono" x="662" y="300">73</text>
+  <text class="lab" x="40" y="332">FLAGS AND WILL</text>
+  <rect class="box" x="40" y="344" width="62" height="52" rx="0"/>
+  <text class="head" x="71" y="366">flags</text>
+  <text class="cell mono" x="71" y="384">u8</text>
+  <text class="tagl mono" x="42" y="410">75</text>
+  <rect class="box" x="102" y="344" width="70" height="52" rx="0"/>
+  <text class="head" x="137" y="366">present</text>
+  <text class="cell mono" x="137" y="384">u8</text>
+  <text class="tagl mono" x="104" y="410">76</text>
+  <rect class="box" x="172" y="344" width="56" height="52" rx="0"/>
+  <text class="head" x="200" y="366">qos</text>
+  <text class="cell mono" x="200" y="384">u8</text>
+  <text class="tagl mono" x="174" y="410">77</text>
+  <rect class="box" x="228" y="344" width="64" height="52" rx="0"/>
+  <text class="head" x="260" y="366">retain</text>
+  <text class="cell mono" x="260" y="384">u8</text>
+  <text class="tagl mono" x="230" y="410">78</text>
+  <rect class="box" x="292" y="344" width="80" height="52" rx="0"/>
+  <text class="head" x="332" y="366">delay_ms</text>
+  <text class="cell mono" x="332" y="384">u32</text>
+  <text class="tagl mono" x="294" y="410">79</text>
+  <rect class="box" x="372" y="344" width="84" height="52" rx="0"/>
+  <text class="head" x="414" y="366">topic_len</text>
+  <text class="cell mono" x="414" y="384">u16</text>
+  <text class="tagl mono" x="374" y="410">83</text>
+  <rect class="core" x="456" y="344" width="130" height="52" rx="0"/>
+  <text class="head" x="521" y="366">topic</text>
+  <text class="cell mono" x="521" y="384">≤ 256</text>
+  <text class="tagl mono" x="458" y="410">85</text>
+  <rect class="box" x="586" y="344" width="98" height="52" rx="0"/>
+  <text class="head" x="635" y="366">payload_len</text>
+  <text class="cell mono" x="635" y="384">u16</text>
+  <rect class="core" x="684" y="344" width="196" height="52" rx="0"/>
+  <text class="head" x="782" y="366">payload</text>
+  <text class="cell mono" x="782" y="384">≤ 512</text>
+  <text class="lab" x="40" y="442">SUBSCRIPTIONS</text>
+  <text class="headr" x="880" y="442">up to 32</text>
+  <rect class="box" x="40" y="454" width="120" height="52" rx="0"/>
+  <text class="head" x="100" y="476">sub_count</text>
+  <text class="cell mono" x="100" y="494">u8</text>
+  <text class="note" x="180" y="485">×</text>
+  <rect class="box" x="200" y="454" width="70" height="52" rx="0"/>
+  <text class="head" x="235" y="476">qos</text>
+  <text class="cell mono" x="235" y="494">u8</text>
+  <rect class="box" x="270" y="454" width="80" height="52" rx="0"/>
+  <text class="head" x="310" y="476">options</text>
+  <text class="cell mono" x="310" y="494">u8</text>
+  <rect class="box" x="350" y="454" width="110" height="52" rx="0"/>
+  <text class="head" x="405" y="476">filter_len</text>
+  <text class="cell mono" x="405" y="494">u16</text>
+  <rect class="amber-box" x="460" y="454" width="140" height="52" rx="0"/>
+  <text class="head" x="530" y="476">sub_id</text>
+  <text class="cell mono" x="530" y="494">u32, if bit 6</text>
+  <rect class="core" x="600" y="454" width="280" height="52" rx="0"/>
+  <text class="head" x="740" y="476">filter</text>
+  <text class="cell mono" x="740" y="494">≤ 256</text>
+  <text class="lab" x="40" y="540">IN FLIGHT</text>
+  <text class="headr" x="880" y="540">up to 16</text>
+  <rect class="box" x="40" y="552" width="120" height="52" rx="0"/>
+  <text class="head" x="100" y="574">inflight_count</text>
+  <text class="cell mono" x="100" y="592">u8</text>
+  <text class="note" x="180" y="583">×</text>
+  <rect class="core" x="200" y="552" width="680" height="52" rx="0"/>
+  <text class="head" x="540" y="574">entry</text>
+  <text class="cell mono" x="540" y="592">36 bytes, as in QSR2</text>
+  <text class="lab" x="40" y="638">OWED DELIVERIES</text>
+  <text class="headr" x="880" y="638">up to 16</text>
+  <rect class="box" x="40" y="650" width="120" height="52" rx="0"/>
+  <text class="head" x="100" y="672">owed_count</text>
+  <text class="cell mono" x="100" y="690">u8</text>
+  <text class="note" x="180" y="681">×</text>
+  <rect class="box" x="200" y="650" width="100" height="52" rx="0"/>
+  <text class="head" x="250" y="672">packet_id</text>
+  <text class="cell mono" x="250" y="690">u16 BE</text>
+  <rect class="box" x="300" y="650" width="60" height="52" rx="0"/>
+  <text class="head" x="330" y="672">qos</text>
+  <text class="cell mono" x="330" y="690">u8</text>
+  <rect class="box" x="360" y="650" width="80" height="52" rx="0"/>
+  <text class="head" x="400" y="672">released</text>
+  <text class="cell mono" x="400" y="690">u8</text>
+  <rect class="box" x="440" y="650" width="100" height="52" rx="0"/>
+  <text class="head" x="490" y="672">generation</text>
+  <text class="cell mono" x="490" y="690">u32</text>
+  <rect class="box" x="540" y="650" width="90" height="52" rx="0"/>
+  <text class="head" x="585" y="672">body_len</text>
+  <text class="cell mono" x="585" y="690">u16</text>
+  <rect class="core" x="630" y="650" width="250" height="52" rx="0"/>
+  <text class="head" x="755" y="672">PUBLISH body</text>
+  <text class="cell mono" x="755" y="690">≤ 1920</text>
+  <text class="note" x="460" y="742">then the handoff tail (delivery_hw and up to 64 apply cursors) and the crc32 over everything before it</text>
+</svg>

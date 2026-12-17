@@ -59,6 +59,8 @@ pub struct PendingRead {
     pub stream: u64,
     pub tenant: u32,
     pub qos: u8,
+    /// The subscription's identifier, for the answers; 0 for none.
+    pub sub_id: u32,
     pub pattern: [u8; FLOW_PATTERN_MAX],
     pub pattern_len: u16,
     /// The entry to resume the scan from.
@@ -80,6 +82,7 @@ impl PendingRead {
             stream: 0,
             tenant: 0,
             qos: 0,
+            sub_id: 0,
             pattern: [0; FLOW_PATTERN_MAX],
             pattern_len: 0,
             next: 0,
@@ -239,6 +242,7 @@ impl Flow {
         stream: u64,
         tenant: u32,
         qos: u8,
+        sub_id: u32,
         pattern: &[u8],
     ) -> bool {
         if pattern.len() > FLOW_PATTERN_MAX {
@@ -253,6 +257,7 @@ impl Flow {
         r.stream = stream;
         r.tenant = tenant;
         r.qos = qos;
+        r.sub_id = sub_id;
         r.pattern[..pattern.len()].copy_from_slice(pattern);
         r.pattern_len = pattern.len() as u16;
         true

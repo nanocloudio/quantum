@@ -20,7 +20,7 @@
 //!
 //! ## Per-step bound
 //!
-//! Every entry point handles one packet or one entry; a SUBSCRIBE entry
+//! Every entry point handles one packet or one entry. An UNSUBSCRIBE entry
 //! whose filters the outputs have no room for goes on next step from the
 //! filter it reached. [`sweep`] walks the session table once a second.
 
@@ -76,7 +76,38 @@ impl OpBody {
     }
 }
 
+/// One filter of a SUBSCRIBE or UNSUBSCRIBE, as the codec and the log carry
+/// it: `[options][sub_id:4 LE][len:2 BE][filter]`.
+#[derive(Clone, Copy)]
+struct Filter<'a> {
+    options: u8,
+    sub_id: u32,
+    filter: &'a [u8],
+}
+
+impl Filter<'_> {
+    /// The options the worker's book keeps beside the QoS.
+    fn book(&self) -> u8 {
+        self.options & !(wire::SUB_QOS | wire::SUB_HAS_ID)
+    }
+}
+
+/// Its filters, to the first that is cut short.
+impl<'a> Iterator for Reader<'a> {
+    type Item = Filter<'a>;
+    fn next(&mut self) -> Option<Filter<'a>> {
+        let options = self.u8()?;
+        let sub_id = wire::take_sub_id(options, &mut self.b)?;
+        Some(Filter {
+            options,
+            sub_id,
+            filter: self.field()?,
+        })
+    }
+}
+
 /// A reader over a packet or an op body: past the end it reads `None`.
+#[derive(Clone)]
 struct Reader<'a> {
     b: &'a [u8],
 }
@@ -408,7 +439,8 @@ pub(super) unsafe fn connect(
 }
 
 /// Take a SUBSCRIBE or UNSUBSCRIBE (`pkt`) from `conn`:
-///   `[packet_id:2 BE]` then per filter `[qos][len:2 BE][filter]`.
+///   `[packet_id:2 BE]` then per filter `[options][sub_id:4 LE]`
+///   `[len:2 BE][filter]`, `sub_id` there only with `SUB_HAS_ID` set.
 /// Every filter goes in one entry; a filter the broker cannot hold keeps
 /// its place as its refusal.
 ///
@@ -453,13 +485,17 @@ pub(super) unsafe fn filters(
     b.put(&mut s.out_buf, &cid.to_le_bytes());
     let mut whole = true;
     while whole && !r.b.is_empty() {
-        let (Some(qos), Some(filter)) = (r.u8(), r.field()) else {
+        let Some(f) = r.next() else {
             whole = false;
             continue;
         };
+        let filter = f.filter;
         if filter.len() <= mflow::FLOW_PATTERN_MAX && wire::mqtt_filter_valid(filter) {
-            let qos = if op == OP_SUBSCRIBE { qos.min(2) } else { 0 };
-            b.put(&mut s.out_buf, &[qos]);
+            let options = if op == OP_SUBSCRIBE { f.options } else { 0 };
+            b.put(&mut s.out_buf, &[options]);
+            if options & wire::SUB_HAS_ID != 0 {
+                b.put(&mut s.out_buf, &f.sub_id.to_le_bytes());
+            }
             b.put(&mut s.out_buf, &(filter.len() as u16).to_be_bytes());
             b.put(&mut s.out_buf, filter);
         } else {
@@ -675,6 +711,73 @@ pub(super) unsafe fn retry_ends(s: &mut ModuleState, sys: &SyscallTable, now: u6
     }
 }
 
+/// Tell each partition that has clients connected through another node that
+/// this one is there (`presence`), and end the connections the log has
+/// through a node this one finds gone. Nothing is proposed while every
+/// client the log has is this node's.
+///
+/// # Safety
+/// `sys` must point at a live kernel syscall table.
+unsafe fn sweep_presence(s: &mut ModuleState, sys: &SyscallTable, now: u64) {
+    if !s.self_id_stated || s.absent_after_ms == 0 {
+        return;
+    }
+    let period = u64::from(s.absent_after_ms) / u64::from(presence::BEATS_GONE);
+    let due = now.wrapping_sub(s.presence_ms) >= period;
+    // Per partition: a shard of its, and whose clients it has connected.
+    let mut shard = [0u32; MAX_APPLY_PARTITIONS];
+    let mut own = 0u64;
+    let mut others = 0u64;
+    for si in 0..MAX_SESSIONS {
+        if !sessions::is_connected(&s.sessions, si) {
+            continue;
+        }
+        let Some(p) = sessions::partition(&s.sessions, si).map(usize::from) else {
+            continue;
+        };
+        let Some(key) = shard.get_mut(p) else {
+            continue;
+        };
+        *key = sessions::shard(&s.sessions, si);
+        let node = sessions::origin(&s.sessions, si);
+        if node == s.self_id {
+            own |= 1 << p;
+            continue;
+        }
+        others |= 1 << p;
+        if s.presence.ends_for(p, node, s.self_id) && sessions::end_owed(&s.sessions, si).is_none()
+        {
+            sessions::owe_end(&mut s.sessions, si, wire::QDISC_REASON_LOST);
+            s.ends_waiting = true;
+        }
+    }
+    // One worker speaks for the node.
+    if !due || s.worker_id != 0 {
+        return;
+    }
+    s.presence_ms = now;
+    for (p, &key) in shard.iter().enumerate() {
+        let (mine, theirs) = (own >> p & 1 != 0, others >> p & 1 != 0);
+        if !s.presence.owes_beat(p, mine, theirs) {
+            continue;
+        }
+        let mut b = [0u8; wire::QPROP_TAGGED_HDR_LEN + 1];
+        let cid = correlate::issue(&mut s.correlate);
+        b[..wire::TAGGED_PROPOSAL_HDR].copy_from_slice(&cid.to_le_bytes());
+        wire::encode_qprop_header(
+            &mut b[wire::TAGGED_PROPOSAL_HDR..wire::QPROP_TAGGED_HDR_LEN],
+            wire::QOP_NODE_PRESENT,
+            0,
+            SESSION_SLOT_REMOTE,
+        );
+        b[wire::QPROP_TAGGED_HDR_LEN] = s.self_id;
+        // One refused is made up for by the next.
+        if emit_keyed_unowned(sys, s.out_proposals_tagged, &s.view, key, &b) {
+            s.proposals_emitted = s.proposals_emitted.wrapping_add(1);
+        }
+    }
+}
+
 /// Once a second: fail the operations that took too long, propose again the
 /// ends that did not commit, and end the connections this node held before
 /// it restarted — the log has their CONNECT, and nothing else ever will
@@ -683,6 +786,7 @@ pub(super) unsafe fn retry_ends(s: &mut ModuleState, sys: &SyscallTable, now: u6
 /// # Safety
 /// `sys` must point at a live kernel syscall table.
 pub(super) unsafe fn sweep(s: &mut ModuleState, sys: &SyscallTable, now: u64) {
+    sweep_presence(s, sys, now);
     while let Some(cid) = correlate::overdue(&s.correlate, &ANSWERED, now, ANSWER_TIMEOUT_MS) {
         fail(s, sys, cid, wire::MQTT_REASON_UNAVAILABLE);
     }
@@ -750,6 +854,7 @@ pub(super) unsafe fn apply_connect(
     let cid = r.le64().unwrap_or(0);
     let origin = r.u8().unwrap_or(wire::PRODUCE_ORIGIN_NONE);
 
+    s.presence.seen(usize::from(s.applying_partition), origin);
     let prior = sessions::find_by_stream(&s.sessions, tenant, stream_hash);
     if prior.is_none() {
         s.apply_connect_no_prior = s.apply_connect_no_prior.wrapping_add(1);
@@ -909,6 +1014,7 @@ unsafe fn end_state(
     );
     s.sub_book.clear(i as u32);
     s.ledger.drop_stream(tenant, stream_hash);
+    s.records.drop_session(tenant, stream_hash);
     end_deliveries(s, sys, i);
     sessions::reset_delivery_state(&mut s.sessions, i);
     sessions::clear_flow(&mut s.sessions, i);
@@ -981,6 +1087,21 @@ pub(super) unsafe fn apply_disconnect(
 
     if sessions::is_active(&s.sessions, i) {
         s.session_count = s.session_count.saturating_sub(1);
+        // Ended by another node that thought this one gone: its client
+        // connects again.
+        if let Some(conn) =
+            sessions::conn_id(&s.sessions, i).filter(|_| !sessions::is_transient(&s.sessions, i))
+        {
+            correlate::forget_conn(&mut s.correlate, conn, &ANSWERED);
+            answer(
+                s,
+                sys,
+                conn,
+                PKT_DISCONNECT,
+                &[wire::MQTT_REASON_UNAVAILABLE],
+            );
+            sessions::unbind_conn(&mut s.sessions, i);
+        }
     }
     if expiry_s == 0 {
         end_state(s, sys, tenant, stream_hash, i);
@@ -990,9 +1111,9 @@ pub(super) unsafe fn apply_disconnect(
     }
 }
 
-/// Apply `wire::QOP_SUBSCRIBE` or `QOP_UNSUBSCRIBE` (`subscribe`), and
-/// answer its client if it is this worker's. `false`: an output has no room
-/// for the next filter, and the entry is to be applied again, from there.
+/// Apply `wire::QOP_SUBSCRIBE` or `QOP_UNSUBSCRIBE` (`subscribe`). `false`:
+/// an output has no room for the next of it, and the entry is to be applied
+/// again, from there.
 ///
 /// # Safety
 /// As [`apply_connect`].
@@ -1009,8 +1130,19 @@ pub(super) unsafe fn apply_filters(
     if p.version != wire::QPROP_VERSION_V2 {
         // One filter, and nobody waiting for an answer.
         let qos = if subscribe { r.u8() } else { Some(0) };
-        if let (Some(qos), Some(stream), Some(f)) = (qos, r.le64(), r.field()) {
-            apply_filter(s, sys, p.tenant, stream, subscribe, qos, f);
+        if let (Some(qos), Some(stream), Some(filter)) = (qos, r.le64(), r.field()) {
+            if subscribe {
+                let one = Filter {
+                    options: qos & wire::SUB_QOS,
+                    sub_id: 0,
+                    filter,
+                };
+                if !apply_subscribe(s, sys, p.tenant, stream, 0, core::iter::once(one)) {
+                    return false;
+                }
+            } else {
+                apply_unsubscribe(s, sys, p.tenant, stream, filter);
+            }
             s.applied = s.applied.wrapping_add(1);
         }
         return true;
@@ -1018,7 +1150,13 @@ pub(super) unsafe fn apply_filters(
     let (Some(stream), Some(cid)) = (r.le64(), r.le64()) else {
         return true;
     };
-    let filters = r.b;
+    if subscribe {
+        if !apply_subscribe(s, sys, p.tenant, stream, cid, r) {
+            return false;
+        }
+        s.applied = s.applied.wrapping_add(1);
+        return true;
+    }
 
     // Where the last step left this entry.
     let at = (s.applying_partition, s.applying_index);
@@ -1027,54 +1165,62 @@ pub(super) unsafe fn apply_filters(
     } else {
         0
     };
+    let mut codes = [0u8; OP_MAX / 3];
     let mut done = 0u16;
-    while let (Some(qos), Some(f)) = (r.u8(), r.field()) {
-        if done >= from && qos & 0x80 == 0 {
+    for f in r {
+        let refused = f.options & wire::SUB_REFUSED != 0;
+        if done >= from && !refused {
             if !outputs_ready_for_apply(s, sys) {
                 s.filters_at = at;
                 s.filters_done = done;
                 return false;
             }
-            apply_filter(s, sys, p.tenant, stream, subscribe, qos, f);
+            apply_unsubscribe(s, sys, p.tenant, stream, f.filter);
+        }
+        if let Some(c) = codes.get_mut(usize::from(done)).filter(|_| refused) {
+            *c = f.options;
         }
         done += 1;
     }
     s.filters_at = (0, 0);
     s.applied = s.applied.wrapping_add(1);
-
-    let op = if subscribe {
-        OP_SUBSCRIBE
-    } else {
-        OP_UNSUBSCRIBE
-    };
-    if correlate::op_of(&s.correlate, cid) != Some(op) {
-        return true;
-    }
-    let conn = correlate::conn_of(&s.correlate, cid).unwrap_or(0);
-    let Some((slot, packet_id, _)) = correlate::take(&mut s.correlate, cid) else {
-        return true;
-    };
-    if sessions::conn_id(&s.sessions, slot as usize) != Some(conn) {
-        return true;
-    }
-    // `[packet_id:2 BE]` and a reason code per filter, in order: the QoS
-    // granted, or why not. The codec shapes both for the client's version.
-    let mut out = [0u8; 2 + OP_MAX / 3];
-    out[..2].copy_from_slice(&packet_id.to_be_bytes());
-    let mut n = 2;
-    let mut r = Reader { b: filters };
-    while let (Some(qos), Some(_)) = (r.u8(), r.field()) {
-        if n < out.len() {
-            out[n] = qos;
-            n += 1;
-        }
-    }
-    let pkt = if subscribe { PKT_SUBACK } else { PKT_UNSUBACK };
-    answer(s, sys, conn, pkt, &out[..n]);
+    let n = usize::from(done).min(codes.len());
+    answer_filters(s, sys, cid, OP_UNSUBSCRIBE, &codes[..n]);
     true
 }
 
-/// Add or remove one filter of the session `stream` names.
+/// Answer the client whose SUBSCRIBE or UNSUBSCRIBE (`op`) `cid` is, if it
+/// is this worker's: `[packet_id:2 BE]` and a reason code per filter, in
+/// order. The codec shapes both for the client's version.
+///
+/// # Safety
+/// As [`apply_connect`].
+unsafe fn answer_filters(s: &mut ModuleState, sys: &SyscallTable, cid: u64, op: u8, codes: &[u8]) {
+    if correlate::op_of(&s.correlate, cid) != Some(op) {
+        return;
+    }
+    let conn = correlate::conn_of(&s.correlate, cid).unwrap_or(0);
+    let Some((slot, packet_id, _)) = correlate::take(&mut s.correlate, cid) else {
+        return;
+    };
+    if sessions::conn_id(&s.sessions, slot as usize) != Some(conn) {
+        return;
+    }
+    let mut out = [0u8; 2 + OP_MAX / 3];
+    out[..2].copy_from_slice(&packet_id.to_be_bytes());
+    let n = 2 + codes.len().min(OP_MAX / 3);
+    out[2..n].copy_from_slice(&codes[..n - 2]);
+    let pkt = if op == OP_SUBSCRIBE {
+        PKT_SUBACK
+    } else {
+        PKT_UNSUBACK
+    };
+    answer(s, sys, conn, pkt, &out[..n]);
+}
+
+/// File the filters of one SUBSCRIBE of the session `stream` names with
+/// topic_engine, which says what came of each ([`subscribed`]): only it
+/// knows whether the table has room. `false` when the topic bus has none.
 ///
 /// A subscription is recorded where its topic's publishes arrive and where
 /// its session is, and nowhere else: the first matches it, and only the
@@ -1084,57 +1230,176 @@ pub(super) unsafe fn apply_filters(
 ///
 /// # Safety
 /// `sys` must point at a live kernel syscall table.
-unsafe fn apply_filter(
+unsafe fn apply_subscribe<'a>(
     s: &mut ModuleState,
     sys: &SyscallTable,
     tenant: TenantId,
     stream: StreamHash,
-    subscribe: bool,
-    qos: u8,
-    filter: &[u8],
-) {
+    cid: u64,
+    filters: impl Iterator<Item = Filter<'a>> + Clone,
+) -> bool {
     let local = sessions::find_by_stream(&s.sessions, tenant, stream)
         .filter(|&i| sessions::is_present(&s.sessions, i));
-    if !subscribe {
-        let Some(i) = local else {
-            return;
-        };
-        s.sub_book.unsubscribe(i as u32, filter);
-        // MSG_TOPIC_UNSUBSCRIBE:
-        //   [tenant:u32 LE][session_slot:u32 LE][topic_len:u16 LE][topic]
-        let mut b = [0u8; 10 + mflow::FLOW_PATTERN_MAX];
-        let n = 10 + filter.len();
-        if n > b.len() {
-            return;
-        }
-        b[..4].copy_from_slice(&tenant.to_le_bytes());
-        b[4..8].copy_from_slice(&(i as u32).to_le_bytes());
-        b[8..10].copy_from_slice(&(filter.len() as u16).to_le_bytes());
-        for (d, v) in b[10..].iter_mut().zip(filter) {
-            *d = *v;
-        }
-        try_emit(sys, s.out_topic, wire::MSG_TOPIC_UNSUBSCRIBE, &b[..n]);
-        return;
-    }
-    let owns_topic = s.view.owns_shard(wire::shard_mqtt_topic(tenant, filter));
-    if !owns_topic && local.is_none() {
-        return;
-    }
     let slot = local.map_or(SESSION_SLOT_REMOTE, |i| i as u32);
-    if local.is_some() {
-        // The worker's own book of the subscription, for a site export.
-        s.sub_book.subscribe(slot, qos, filter);
-    }
     let from = s.applying_from();
-    emit_subscribe(s, sys, tenant, slot, stream, qos, from, filter);
-    // Retained messages, for a subscriber this worker serves: the read is
-    // filed (`mflow`) and asked of `messaging` as the park has credit. A
-    // shared subscription is sent none (MQTT 5 §4.8.2).
-    if s.out_messaging >= 0
-        && local.is_some_and(|i| sessions::is_active(&s.sessions, i))
-        && !filter.starts_with(b"$share/")
-        && !s.mflow.read_add(slot, stream, tenant, qos, filter)
-    {
-        s.retained_reads_refused = s.retained_reads_refused.wrapping_add(1);
+    let mut sub = Subscribe::new(s, tenant, slot, stream, cid, from, local.is_some());
+    let mut any = local.is_some();
+    for f in filters.clone() {
+        let code = if f.options & wire::SUB_REFUSED != 0 {
+            f.options
+        } else if local.is_some() || s.view.owns_shard(wire::shard_mqtt_topic(tenant, f.filter)) {
+            any = true;
+            0
+        } else {
+            wire::SUB_REFUSED
+        };
+        sub.filter(code, f.options, f.sub_id, f.filter);
     }
+    if s.out_topic >= 0 && any && !sub.send(s, sys) {
+        return false;
+    }
+    if local.is_some() {
+        // The worker's own book of the subscriptions, for a site export.
+        for f in filters.filter(|f| f.options & wire::SUB_REFUSED == 0) {
+            s.sub_book.subscribe_with(
+                slot,
+                f.options & wire::SUB_QOS,
+                f.book(),
+                f.sub_id,
+                f.filter,
+            );
+        }
+    }
+    true
+}
+
+/// Go on with the `MSG_TOPIC_SUBSCRIBED` kept (`s.subscribed`): what
+/// topic_engine refused leaves the worker's book; for each subscription
+/// this worker serves, the retained messages its options ask for are read
+/// (filed with `mflow`, asked of `messaging` as the park has credit); then
+/// the client is answered. `false` while it waits for a read slot.
+///
+/// # Safety
+/// `sys` must point at a live kernel syscall table.
+pub(super) unsafe fn subscribed(s: &mut ModuleState, sys: &SyscallTable) -> bool {
+    if s.subscribed_len == 0 {
+        return true;
+    }
+    let body = core::slice::from_raw_parts(s.subscribed.as_ptr(), s.subscribed_len);
+    let mut r = Reader { b: body };
+    let (Some(tenant), Some(slot), Some(stream), Some(cid)) =
+        (r.le32(), r.le32(), r.le64(), r.le64())
+    else {
+        s.subscribed_len = 0;
+        return true;
+    };
+    let si = slot as usize;
+    // Its slot may be another session's by now.
+    let here = si < MAX_SESSIONS
+        && sessions::is_present(&s.sessions, si)
+        && sessions::tenant(&s.sessions, si) == tenant
+        && sessions::stream_hash(&s.sessions, si) == stream;
+    while let Some(f) = Filed::at(body, s.subscribed_at) {
+        if here && f.code & wire::SUB_REFUSED != 0 {
+            s.sub_book.unsubscribe(slot, f.filter);
+        } else if here && s.out_messaging >= 0 && sessions::is_active(&s.sessions, si) && f.reads()
+        {
+            if s.mflow.reads_free() == 0 {
+                return false;
+            }
+            let qos = f.options & wire::SUB_QOS;
+            if !s
+                .mflow
+                .read_add(slot, stream, tenant, qos, f.sub_id, f.filter)
+            {
+                s.retained_reads_refused = s.retained_reads_refused.wrapping_add(1);
+            }
+        }
+        s.subscribed_at = f.next;
+    }
+    let mut codes = [0u8; OP_MAX / 3];
+    let mut n = 0;
+    let mut at = wire::TOPIC_SUBSCRIBE_HDR;
+    while let (Some(f), Some(c)) = (Filed::at(body, at), codes.get_mut(n)) {
+        *c = if f.code & wire::SUB_REFUSED != 0 {
+            f.code
+        } else {
+            f.options & wire::SUB_QOS
+        };
+        n += 1;
+        at = f.next;
+    }
+    s.subscribed_len = 0;
+    answer_filters(s, sys, cid, OP_SUBSCRIBE, &codes[..n]);
+    true
+}
+
+/// One filter of a `MSG_TOPIC_SUBSCRIBED`.
+struct Filed<'a> {
+    code: u8,
+    options: u8,
+    sub_id: u32,
+    filter: &'a [u8],
+    /// Where the one after it starts.
+    next: usize,
+}
+
+impl<'a> Filed<'a> {
+    fn at(body: &'a [u8], at: usize) -> Option<Self> {
+        let (h, rest) = body
+            .get(at..)?
+            .split_first_chunk::<{ wire::TOPIC_FILTER_HDR }>()?;
+        let n = usize::from(u16::from_le_bytes([h[6], h[7]]));
+        Some(Self {
+            code: h[0],
+            options: h[1],
+            sub_id: u32::from_le_bytes([h[2], h[3], h[4], h[5]]),
+            filter: rest.get(..n)?,
+            next: at + wire::TOPIC_FILTER_HDR + n,
+        })
+    }
+
+    /// Whether the client is sent what is retained on it (MQTT 5 §3.8.3.1):
+    /// by its Retain Handling, and never for a shared subscription (§4.8.2).
+    fn reads(&self) -> bool {
+        let wanted = match self.options & wire::SUB_RETAIN_HANDLING {
+            0 => true,
+            0x10 => self.code == wire::SUB_CODE_NEW,
+            _ => false,
+        };
+        wanted && !self.filter.starts_with(b"$share/")
+    }
+}
+
+/// Remove one filter of the session `stream` names.
+///
+/// # Safety
+/// `sys` must point at a live kernel syscall table.
+unsafe fn apply_unsubscribe(
+    s: &mut ModuleState,
+    sys: &SyscallTable,
+    tenant: TenantId,
+    stream: StreamHash,
+    filter: &[u8],
+) {
+    let Some(i) = sessions::find_by_stream(&s.sessions, tenant, stream)
+        .filter(|&i| sessions::is_present(&s.sessions, i))
+    else {
+        return;
+    };
+    s.sub_book.unsubscribe(i as u32, filter);
+    // MSG_TOPIC_UNSUBSCRIBE:
+    //   [tenant:u32 LE][session_slot:u32 LE][topic_len:u16 LE][topic]
+    let mut b = [0u8; 10 + mflow::FLOW_PATTERN_MAX];
+    let n = 10 + filter.len();
+    if n > b.len() {
+        return;
+    }
+    b[..4].copy_from_slice(&tenant.to_le_bytes());
+    b[4..8].copy_from_slice(&(i as u32).to_le_bytes());
+    b[8..10].copy_from_slice(&(filter.len() as u16).to_le_bytes());
+    for (d, v) in b[10..].iter_mut().zip(filter) {
+        *d = *v;
+    }
+    try_emit(sys, s.out_topic, wire::MSG_TOPIC_UNSUBSCRIBE, &b[..n]);
 }

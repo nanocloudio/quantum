@@ -6,9 +6,11 @@ broker, reached only over mutual TLS by that tenant's devices. A platform that
 hosts tenants deploys one per tenant. Nanocloud deploys it as a graph pod in a
 tenant's namespace.
 
-```text
-linux_net ⇄ tls ⇄ broker (the quantum_broker stack: peer_router ⇄ protocol ⇄ …)
-```
+<p align="center">
+  <img src="../diagrams/tenant-broker.svg"
+       alt="linux_net exchanges ciphertext with tls, which verifies the device. tls exchanges clear bytes with the quantum_broker stack: peer_router, protocol, and session_processor with consensus."
+       width="920">
+</p>
 
 ## Who gets in
 

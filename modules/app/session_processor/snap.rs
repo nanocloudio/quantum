@@ -972,8 +972,6 @@ unsafe fn begin(s: &mut ModuleState, sys: &SyscallTable, partition: u8) {
     {
         consumers::image_begin(&mut s.consumers, tag);
         s.idem.image_begin(tag);
-        // A group may come back in another slot.
-        s.gen_proposed = [0; KGROUPS];
     }
     s.ledger.image_begin(tag);
     let x = &mut s.snap;
@@ -1024,19 +1022,26 @@ unsafe fn restore(s: &mut ModuleState, sys: &SyscallTable, partition: u8, now: u
             kept = sessions::image_restore(&mut s.sessions, partition, now, body).is_some();
         }
         image::IMG_SUBSCRIPTION => {
-            let (tenant, stream, qos) = (b.u32(), b.u64(), b.u8());
-            let filter = b.rest();
-            if !b.ok() {
+            let (tenant, stream, options) = (b.u32(), b.u64(), b.u8());
+            let mut filter = b.rest();
+            let sub_id = wire::take_sub_id(options, &mut filter);
+            let (Some(sub_id), true) = (sub_id, b.ok()) else {
                 return false;
-            }
+            };
+            let options = options & !wire::SUB_HAS_ID;
             let slot = match sessions::find_by_stream(&s.sessions, tenant, stream) {
                 Some(si) => {
-                    s.sub_book.subscribe(si as u32, qos, filter);
+                    let beside = options & !wire::SUB_QOS;
+                    let qos = options & wire::SUB_QOS;
+                    s.sub_book
+                        .subscribe_with(si as u32, qos, beside, sub_id, filter);
                     si as u32
                 }
                 None => SESSION_SLOT_REMOTE,
             };
-            emit_subscribe(s, sys, tenant, slot, stream, qos, tag, filter);
+            let mut sub = Subscribe::new(s, tenant, slot, stream, 0, tag, false);
+            sub.filter(0, options, sub_id, filter);
+            sub.send(s, sys);
         }
         image::IMG_RETAINED => {
             let mut w = [0u8; image::IMG_BODY_MAX + 1];

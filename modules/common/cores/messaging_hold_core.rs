@@ -33,6 +33,8 @@ pub struct ReadCursor {
     pub tenant: u32,
     pub session_slot: u32,
     pub sub_qos: u8,
+    /// The subscription's identifier, echoed in each answer; 0 for none.
+    pub sub_id: u32,
     pub pattern: [u8; PATTERN_MAX],
     pub pattern_len: u16,
     pub next: u32,
@@ -59,6 +61,7 @@ impl ReadCursor {
             tenant,
             session_slot,
             sub_qos,
+            sub_id: 0,
             pattern: p,
             pattern_len: pattern.len() as u16,
             next: from,

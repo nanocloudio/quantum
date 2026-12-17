@@ -298,7 +298,11 @@ pub fn on_read(r: &mut Retained, payload: &[u8]) -> hold::Owed {
     ]);
     let max = u16::from_le_bytes([payload[tail + 4], payload[tail + 5]]);
     match hold::ReadCursor::new(tenant, session_slot, sub_qos, &payload[11..tail], from, max) {
-        Some(c) => {
+        Some(mut c) => {
+            c.sub_id = payload[..plen]
+                .get(tail + 6..)
+                .and_then(|b| b.first_chunk::<4>())
+                .map_or(0, |b| u32::from_le_bytes(*b));
             r.reads = r.reads.wrapping_add(1);
             hold::Owed::Read(c)
         }
@@ -310,8 +314,8 @@ pub fn on_read(r: &mut Retained, payload: &[u8]) -> hold::Owed {
 /// matching entry:
 /// `[tenant:u32 LE][topic_hash:u64 LE][session_slot:u32 LE][sub_qos:u8]`
 /// `[topic_len:u16 LE][topic_bytes][payload_len:u32 LE][payload_bytes]`
-/// `[from:u8]`.
-/// The echoed `(session_slot, sub_qos)` lets the consumer attribute the
+/// `[from:u8][sub_id:u32 LE]`.
+/// The echoed `(session_slot, sub_qos, sub_id)` lets the consumer attribute the
 /// delivery without a separate in-flight lookup table. `Some(next)` once
 /// `c.left` is spent (the entry to resume from) or every entry has been
 /// matched (`hold::READ_DONE`); `None` when `out_read` had no room, `c.next`
@@ -348,7 +352,7 @@ pub unsafe fn read_from(
         let topic_hash = r.entries[i].topic_hash;
         let topic_len = entry_topic_len;
         let payload_len = r.entries[i].payload_len as usize;
-        let total = 17 + 2 + topic_len + 4 + payload_len + 1;
+        let total = 17 + 2 + topic_len + 4 + payload_len + 1 + 4;
         if total > r.buf.len() {
             i += 1;
             continue;
@@ -378,7 +382,8 @@ pub unsafe fn read_from(
                 payload_len,
             );
         }
-        r.buf[total - 1] = r.entries[i].part;
+        r.buf[total - 5] = r.entries[i].part;
+        r.buf[total - 4..total].copy_from_slice(&c.sub_id.to_le_bytes());
 
         // SAFETY: caller guarantees `sys` is live.
         let written = unsafe {

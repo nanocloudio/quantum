@@ -31,7 +31,8 @@
 //!   out[3] messaging_out  — dedup/offline/retained/group/txn ops (wire envelope)
 //!   out[4] forward_out    — inflight register + lag signal to `flow`
 //!   out[5] audit_out      — audit events (wire envelope)
-//!   out[6] proposals_tagged — correlation-prefixed proposals for QoS 1+
+//!   out[6] proposals_tagged — correlation-prefixed proposals: all whose
+//!                        loss someone must hear of
 //!   out[7] wal_request    — cold-read request for a Kafka Fetch
 //!   out[8] retention_floor — lowest raft index this broker still needs
 //!   out[9] cp_out        — committed entries the control plane owns
@@ -190,6 +191,12 @@ fluxor_rt::define_params! {
     // of this worker is adopted from (docs/architecture/mqtt_anchor.md).
     12, checkpoint_ms, u32, 0
         => |s, d, len| { s.worker.checkpoint_ms = p_u32(d, len, 0, 0); };
+    // How long another node may be silent in the log, while that partition
+    // commits, before the connections the log has through it are ended:
+    // their clients went with it, and their sessions' expiry starts then.
+    // 0 ends none. Needs `self_id`.
+    13, absent_after_ms, u32, 300_000
+        => |s, d, len| { s.absent_after_ms = p_u32(d, len, 0, 300_000); };
 }
 
 /// Kafka idempotent-producer sequence bookkeeping. Enforced on the
@@ -232,6 +239,16 @@ pub mod order {
 pub mod gate {
     include!("../../common/cores/inflight_gate_core.rs");
 }
+/// Which nodes the log has not heard from for good.
+pub mod presence {
+    include!("../../common/cores/node_presence_core.rs");
+}
+const _: () = assert!(presence::PRESENCE_PARTITIONS == MAX_APPLY_PARTITIONS);
+/// How far apply is behind what this node has put in the log.
+pub mod lag {
+    include!("../../common/cores/apply_lag_core.rs");
+}
+const _: () = assert!(lag::LAG_PARTITIONS == MAX_APPLY_PARTITIONS);
 /// What Clustor's refusal of a tagged proposal means for the operation
 /// waiting on it.
 pub mod refusal {
@@ -246,6 +263,11 @@ pub mod term {
 const _: () = assert!(term::REGISTER_LEN == wire::ACK_REGISTER_LEN);
 const _: () = assert!(term::APPLIED_LEN == wire::ACK_APPLIED_LEN);
 const _: () = assert!(term::EMIT_LEN == wire::ACK_EMIT_LEN);
+const _: () = assert!(
+    records::DELIVERY_RECORD_MAX
+        == wire::QPROP_HEADER_LEN + replay::DELIVER_FIXED + replay::DELIVER_BODY_MAX
+        && records::ACK_RECORD_MAX == wire::QPROP_HEADER_LEN + replay::DELIVER_ACK_LEN
+);
 // A completion's failure status is a refusal status: one mapping fails both.
 const _: () = assert!(
     refusal::REFUSED_THROTTLED == wire::CLIENT_REJECT_THROTTLED
@@ -274,6 +296,9 @@ pub mod mflow;
 /// on a full op edge.
 #[path = "../../common/cores/messaging_outbox_core.rs"]
 pub mod outbox;
+/// The delivery records on their way to the log, kept until they apply.
+#[path = "../../common/cores/delivery_records_core.rs"]
+pub mod records;
 pub mod reply_hold;
 mod sessions;
 mod site;
@@ -519,37 +544,6 @@ const MAX_USER_PROP_VAL_LEN: usize = 128;
 const MAX_USER_PROPS_BYTES: usize =
     1 + MAX_USER_PROPS_COUNT * (2 + MAX_USER_PROP_KEY_LEN + 2 + MAX_USER_PROP_VAL_LEN);
 
-/// Parse a self-delimiting user_props block (matches the wire format
-/// in `wire::QOP_PUBLISH` docstring and the codec envelope):
-///   `[count:u8][per prop: key_len:u16 BE, key, val_len:u16 BE, val]`
-/// Returns the number of bytes the block occupies in `buf`, or 0 if
-/// the bytes are malformed. The first byte is treated as `count`; a
-/// truncated entry or a body too short for the claimed sizes is
-/// reported as malformed via a `None`-equivalent return.
-fn user_props_block_len(buf: &[u8]) -> Option<usize> {
-    if buf.is_empty() {
-        return None;
-    }
-    let count = buf[0] as usize;
-    let mut off = 1usize;
-    for _ in 0..count {
-        if off + 2 > buf.len() {
-            return None;
-        }
-        let klen = u16::from_be_bytes([buf[off], buf[off + 1]]) as usize;
-        off += 2 + klen;
-        if off + 2 > buf.len() {
-            return None;
-        }
-        let vlen = u16::from_be_bytes([buf[off], buf[off + 1]]) as usize;
-        off += 2 + vlen;
-        if off > buf.len() {
-            return None;
-        }
-    }
-    Some(off)
-}
-
 /// Operation identifier for tagged Raft proposals, so the ack component's
 /// `MSG_ACK_EMIT` can route to the right MQTT response (PUBACK / PUBREC /
 /// PUBCOMP) per the QoS state machine.
@@ -621,6 +615,14 @@ const KAFKA_INFLIGHT_TIMEOUT_MS: u64 = 8000;
 const KERR_NONE: i16 = 0;
 #[cfg(feature = "kafka")]
 const KERR_REQUEST_TIMED_OUT: i16 = 7;
+/// INVALID_COMMIT_OFFSET_SIZE: what Kafka answers for an offset it has no
+/// room to keep.
+#[cfg(feature = "kafka")]
+const KERR_OFFSET_TABLE_FULL: i16 = 28;
+/// A Produce v8 partition's answer ends `[record_errors: i32 count]
+/// [error_message: nullable string]`: no record named, no message.
+#[cfg(feature = "kafka")]
+const NO_RECORD_ERRORS: [u8; 6] = [0, 0, 0, 0, 0xFF, 0xFF];
 #[cfg(feature = "kafka")]
 const KERR_MESSAGE_TOO_LARGE: i16 = 10;
 #[cfg(feature = "kafka")]
@@ -806,6 +808,17 @@ struct ModuleState {
     self_id: u8,
     /// Whether the graph gave it.
     self_id_stated: bool,
+    /// How long a node may be silent before the clients the log has
+    /// connected through it are ended (param `absent_after_ms`), and what
+    /// has been heard of each.
+    absent_after_ms: u32,
+    presence: presence::Presence,
+    presence_ms: u64,
+    apply_lag: lag::ApplyLag,
+    /// This step takes no publish: apply is too far behind.
+    apply_behind: bool,
+    /// Steps that took none for it.
+    apply_waits: u32,
     /// Kafka time-retention window; 0 disables it.
     kafka_retention_ms: u32,
     /// Non-zero enables key compaction.
@@ -826,6 +839,8 @@ struct ModuleState {
     /// Deliveries the log says each session is owed, applied on every
     /// worker whatever slot the entry names (`replay::DeliveryLedger`).
     ledger: replay::DeliveryLedger,
+    /// This worker's delivery records that have not applied yet.
+    records: records::Records,
     /// Per slot, the most recent committed entry this worker skipped as
     /// another worker's: `(partition, index)`, index 0 = none. The import
     /// cursor rule reads it (`replay::cursor_verdict`).
@@ -1049,11 +1064,6 @@ struct ModuleState {
     /// Member records proposed.
     #[cfg(feature = "kafka")]
     kafka_group_members_proposed: u32,
-    /// Highest generation already proposed per group slot, so the
-    /// reconciliation sweep proposes a change once rather than every
-    /// step.
-    #[cfg(feature = "kafka")]
-    gen_proposed: [i32; KGROUPS],
 
     // ── Apply-side message store + AMQP counters ──
     store: store::Store,
@@ -1080,11 +1090,10 @@ struct ModuleState {
     /// means Metadata is telling them the wrong thing.
     #[cfg(feature = "kafka")]
     kafka_fetch_not_owned: u32,
-    /// OffsetCommits answered WITHOUT durability gating — no inflight
-    /// slot or correlation was free, or the response was too large to
-    /// park. Non-zero means some commits were acknowledged before they
-    /// were durable.
-    kafka_offset_ungated: u32,
+    /// Offsets an OffsetCommit was answered an error for because nothing
+    /// could be proposed: no inflight slot or correlation was free, or the
+    /// proposal edge had no room. The client commits them again.
+    kafka_offset_refused: u32,
     amqp_delivers: u32,
     amqp_consumer_acks: u32,
 
@@ -1118,6 +1127,12 @@ struct ModuleState {
     /// `(partition, index)`, and how many of its filters are done.
     filters_at: (u16, u64),
     filters_done: u16,
+    /// A `MSG_TOPIC_SUBSCRIBED` being acted on (`session_ops::subscribed`),
+    /// its length (0 = none) and the filter to go on from. Nothing more is
+    /// read from topic_engine while one is.
+    subscribed: [u8; BUF_SIZE],
+    subscribed_len: usize,
+    subscribed_at: usize,
     /// MQTT completions dropped because the session generation they
     /// were registered under no longer occupies the slot.
     acks_stale_epoch: u32,
@@ -1294,6 +1309,7 @@ pub unsafe extern "C" fn module_new(
         s.replay_cursor_refused = 0;
         s.deliver_logged = 0;
         s.deliver_unlogged = 0;
+        s.records.init();
         s.redelivered = 0;
         s.ledger.refused = 0;
         for f in s.floors.iter_mut() {
@@ -1358,9 +1374,16 @@ pub unsafe extern "C" fn module_new(
         s.applying_index = 0;
         s.connects_refused = 0;
         s.ends_waiting = false;
+        s.presence = presence::Presence::new();
+        s.apply_lag = lag::ApplyLag::new();
+        s.apply_behind = false;
+        s.apply_waits = 0;
+        s.presence_ms = 0;
         s.ends_retried_ms = 0;
         s.filters_at = (0, 0);
         s.filters_done = 0;
+        s.subscribed_len = 0;
+        s.subscribed_at = 0;
         snap::init(&mut s.snap);
         // Declared last in the manifest.
         s.snap.in_ctl = dev_channel_port(sys, 0, 13);
@@ -1411,7 +1434,6 @@ pub unsafe extern "C" fn module_new(
             s.kafka_group_gen_dropped = 0;
             s.kafka_group_gen_proposed = 0;
             s.kafka_group_members_proposed = 0;
-            s.gen_proposed = [0; KGROUPS];
         }
 
         s.kafka_fetch_rx = 0;
@@ -1428,7 +1450,7 @@ pub unsafe extern "C" fn module_new(
         {
             s.kafka_fetch_not_owned = 0;
         }
-        s.kafka_offset_ungated = 0;
+        s.kafka_offset_refused = 0;
         s.amqp_delivers = 0;
         s.amqp_consumer_acks = 0;
         dev_log(sys, 3, b"[sess] init v9".as_ptr(), 14);
@@ -1781,7 +1803,8 @@ fn seat_has_room(s: &ModuleState, conn: u16) -> bool {
 
 /// Whether the codec envelope `buf` of type `mt` must wait before it is
 /// taken: its session is seated and has no room for the answer it may
-/// cause ([`seat_has_room`]), or it is a QoS 1/2 PUBLISH, or a PUBREL
+/// cause ([`seat_has_room`]), or it is a PUBLISH and apply is too far
+/// behind (`lag`), or it is a QoS 1/2 PUBLISH, or a PUBREL
 /// whose flow has no slot, whose session must wait for an in-flight slot
 /// one of its commits will free (`gate::publish_waits`). A delivery envelope is read
 /// through to the frame it carries. Read only: nothing is admitted,
@@ -1824,6 +1847,9 @@ fn codec_waits(s: &ModuleState, mt: u8, buf: &[u8]) -> bool {
         return false;
     }
     let (proto, pkt_type, flags) = (buf[at], buf[at + 1], buf[at + 2]);
+    if s.apply_behind && proto == PROTO_MQTT && pkt_type == PKT_PUBLISH {
+        return true;
+    }
     let qos = (flags >> 1) & 0x03;
     let takes_slot = (pkt_type == PKT_PUBLISH && qos != 0) || pkt_type == PKT_PUBREL;
     if proto != PROTO_MQTT || !takes_slot {
@@ -2074,9 +2100,17 @@ fn replay_apply_ledger(s: &mut ModuleState, p: &wire::PeeledQProp, start: usize,
     if end <= start || end > s.in_buf.len() {
         return;
     }
+    // The whole record, as it was filed.
+    let record = start.saturating_sub(wire::QPROP_HEADER_LEN)..end;
     match p.op {
         wire::QOP_DELIVER => {
             if let Some(d) = replay::decode_deliver(&s.in_buf[start..end]) {
+                let key = records::Key {
+                    tenant: p.tenant,
+                    stream: d.stream_hash,
+                    packet_id: d.packet_id,
+                };
+                s.records.applied(key, &s.in_buf[record]);
                 if !s.ledger.record(p.tenant, &d) {
                     // What the session is owed is no longer whole here: a
                     // site export of it would leave this delivery out.
@@ -2092,6 +2126,12 @@ fn replay_apply_ledger(s: &mut ModuleState, p: &wire::PeeledQProp, start: usize,
         }
         wire::QOP_DELIVER_ACK => {
             if let Some(a) = replay::decode_deliver_ack(&s.in_buf[start..end]) {
+                let key = records::Key {
+                    tenant: p.tenant,
+                    stream: a.stream_hash,
+                    packet_id: a.packet_id,
+                };
+                s.records.applied(key, &s.in_buf[record]);
                 s.ledger.ack(p.tenant, &a);
             }
         }
@@ -2101,6 +2141,7 @@ fn replay_apply_ledger(s: &mut ModuleState, p: &wire::PeeledQProp, start: usize,
                 let mut h = [0u8; 8];
                 h.copy_from_slice(&s.in_buf[start + 3..start + 11]);
                 s.ledger.drop_stream(p.tenant, u64::from_le_bytes(h));
+                s.records.drop_session(p.tenant, u64::from_le_bytes(h));
             }
         }
         _ => {}
@@ -2108,20 +2149,14 @@ fn replay_apply_ledger(s: &mut ModuleState, p: &wire::PeeledQProp, start: usize,
 }
 
 /// Log a QoS 1/2 delivery just handed to the codec for session `si`
-/// under `packet_id` (`QOP_DELIVER`), keyed to the session's shard.
-/// A delivery that cannot be logged — past the ledger's body bound, or
-/// refused by the proposal edge — is counted: it is not reconstructible.
-///
-/// # Safety
-/// `sys` must be the live kernel syscall table.
-unsafe fn log_delivery(
-    s: &mut ModuleState,
-    sys: &SyscallTable,
-    si: usize,
-    packet_id: u16,
-    qos: u8,
-    body: &[u8],
-) {
+/// under `packet_id` (`QOP_DELIVER`), keyed to the session's shard. The
+/// record is filed, and proposed until it applies (`records`). A delivery
+/// that cannot be filed — past the ledger's body bound, or with no room
+/// while a partition cannot commit — is counted: it is not reconstructible.
+/// `flags` are the PUBLISH's: one sent with RETAIN set says so in its logged
+/// body (`wire::PROPS_RETAIN`), and is sent again as it was.
+fn log_delivery(s: &mut ModuleState, now: u64, si: usize, packet_id: u16, flags: u8, body: &[u8]) {
+    let qos = (flags >> 1) & 0x03;
     if s.log_deliveries == 0 {
         return;
     }
@@ -2145,29 +2180,38 @@ unsafe fn log_delivery(
         },
     );
     let total = wire::QPROP_UNTAGGED_HDR_LEN + n;
+    if flags & 0x01 != 0 && n != 0 {
+        let at = wire::QPROP_UNTAGGED_HDR_LEN + replay::DELIVER_FIXED;
+        if let Some(head) = delivery_props_at(body).and_then(|p| buf.get_mut(at + p)) {
+            *head |= wire::PROPS_RETAIN;
+        }
+    }
     let shard = sessions::shard(&s.sessions, si);
-    if n != 0 && try_emit_keyed(sys, s.out_proposals, &s.view, shard, &buf[..total]) {
+    let key = records::Key {
+        tenant,
+        stream: sessions::stream_hash(&s.sessions, si),
+        packet_id,
+    };
+    if n != 0 && s.records.file_delivery(key, shard, &buf[..total], now) {
         s.deliver_logged = s.deliver_logged.wrapping_add(1);
-        s.proposals_emitted = s.proposals_emitted.wrapping_add(1);
     } else {
         s.deliver_unlogged = s.deliver_unlogged.wrapping_add(1);
     }
 }
 
+/// Where the user-property block of a QoS 1/2 PUBLISH body starts:
+/// `[topic_len:u16 BE][topic][packet_id:u16 BE]` before it.
+fn delivery_props_at(body: &[u8]) -> Option<usize> {
+    let n = usize::from(u16::from_be_bytes(*body.first_chunk()?));
+    Some(2 + n + 2).filter(|&at| at < body.len())
+}
+
 /// Log the progress of the delivery session `si` owes under
 /// `packet_id` (`QOP_DELIVER_ACK`): `replay::ACK_RELEASED` when a QoS 2
 /// subscriber's PUBREC moved it to PUBREL, `replay::ACK_COMPLETE` at the
-/// client's PUBACK or PUBCOMP.
-///
-/// # Safety
-/// `sys` must be the live kernel syscall table.
-unsafe fn log_deliver_ack(
-    s: &mut ModuleState,
-    sys: &SyscallTable,
-    si: usize,
-    packet_id: u16,
-    stage: u8,
-) {
+/// client's PUBACK or PUBCOMP. Filed and proposed as a delivery's record
+/// is, and never ahead of it.
+fn log_deliver_ack(s: &mut ModuleState, now: u64, si: usize, packet_id: u16, stage: u8) {
     if s.log_deliveries == 0 {
         return;
     }
@@ -2188,9 +2232,41 @@ unsafe fn log_deliver_ack(
         },
     );
     let shard = sessions::shard(&s.sessions, si);
-    if try_emit_keyed(sys, s.out_proposals, &s.view, shard, &buf) {
-        s.proposals_emitted = s.proposals_emitted.wrapping_add(1);
+    let key = records::Key {
+        tenant: sessions::tenant(&s.sessions, si),
+        stream: sessions::stream_hash(&s.sessions, si),
+        packet_id,
+    };
+    let completes = stage == replay::ACK_COMPLETE;
+    // With no room it is counted (`dunlog`): the delivery stays owed, and
+    // is sent again if the session resumes.
+    if !s.records.file_ack(key, shard, &buf, completes, now) {
+        s.deliver_unlogged = s.deliver_unlogged.wrapping_add(1);
     }
+}
+
+/// Delivery records proposed per step, at most.
+const RECORDS_PER_STEP: usize = 32;
+
+/// Propose the delivery records that are due, on the tagged port: Clustor
+/// answers each one there, and refuses those of a partition that cannot
+/// commit rather than hold every partition's behind them.
+///
+/// # Safety
+/// `sys` must be the live kernel syscall table.
+unsafe fn propose_records(s: &mut ModuleState, sys: &SyscallTable, now: u64) -> usize {
+    let (chan, view, correlate) = (s.out_proposals_tagged, &s.view, &mut s.correlate);
+    let sent = s.records.pump(now, RECORDS_PER_STEP, |shard, record| {
+        let mut buf = [0u8; wire::TAGGED_PROPOSAL_HDR + records::DELIVERY_RECORD_MAX];
+        let total = wire::TAGGED_PROPOSAL_HDR + record.len();
+        let cid = correlate::issue(correlate);
+        buf[..wire::TAGGED_PROPOSAL_HDR].copy_from_slice(&cid.to_le_bytes());
+        buf[wire::TAGGED_PROPOSAL_HDR..total].copy_from_slice(record);
+        // SAFETY: the caller guarantees `sys` is live.
+        unsafe { emit_keyed_unowned(sys, chan, view, shard, &buf[..total]) }.then_some(cid)
+    });
+    s.proposals_emitted = s.proposals_emitted.wrapping_add(sent as u32);
+    sent
 }
 
 /// Resend, in the order first sent, everything the log says session `si`
@@ -2256,8 +2332,14 @@ unsafe fn redeliver_owed(s: &mut ModuleState, sys: &SyscallTable, si: usize) -> 
                 Reply::Spare,
             )
         } else {
-            let flags = (e.qos << 1) | 0x08; // DUP
-            let body = e.body();
+            let mut flags = (e.qos << 1) | 0x08; // DUP
+            let mut logged = [0u8; replay::DELIVER_BODY_MAX];
+            let body = &mut logged[..e.body().len()];
+            body.copy_from_slice(e.body());
+            if let Some(head) = delivery_props_at(body).and_then(|p| body.get_mut(p)) {
+                flags |= u8::from(*head & wire::PROPS_RETAIN != 0);
+                *head &= !wire::PROPS_RETAIN;
+            }
             emit_codec_reply(
                 s,
                 sys,
@@ -2404,6 +2486,10 @@ unsafe fn emit_kafka_produce_response(
     if api_ver >= 5 {
         body[p..p + 8].copy_from_slice(&0i64.to_be_bytes());
         p += 8;
+    }
+    if api_ver >= 8 {
+        body[p..p + 6].copy_from_slice(&NO_RECORD_ERRORS);
+        p += 6;
     }
     if api_ver >= 1 {
         body[p..p + 4].copy_from_slice(&0i32.to_be_bytes());
@@ -3125,6 +3211,10 @@ unsafe fn emit_kafka_produce_response_multi(
             s.out_buf[p..p + 8].copy_from_slice(&0i64.to_be_bytes());
             p += 8;
         }
+        if e.api_ver >= 8 {
+            s.out_buf[p..p + 6].copy_from_slice(&NO_RECORD_ERRORS);
+            p += 6;
+        }
     }
     if e.api_ver >= 1 {
         s.out_buf[p..p + 4].copy_from_slice(&0i32.to_be_bytes());
@@ -3148,9 +3238,9 @@ unsafe fn emit_kafka_produce_response_multi(
 /// Replicate one member's identity and assignment so a coordinator
 /// change does not cost a rebalance.
 ///
-/// Best-effort: a dropped proposal costs the group a rebalance after
-/// the next failover, which is what happens today anyway, so it is
-/// counted rather than retried. It must never block SyncGroup.
+/// It must never block SyncGroup, so nothing waits for it here: an
+/// assignment that has not applied is proposed again by
+/// [`reconcile_groups`].
 ///
 /// # Safety
 /// Caller must hold an exclusive `&mut ModuleState` and supply a valid
@@ -3172,17 +3262,19 @@ unsafe fn propose_group_member(
         return;
     }
     let body_len = 2 + nl + 1 + ml + 2 + al;
-    let total = wire::QPROP_UNTAGGED_HDR_LEN + body_len;
+    let total = wire::QPROP_TAGGED_HDR_LEN + body_len;
     if total > s.out_buf.len() {
         return;
     }
+    let cid = correlate::issue(&mut s.correlate);
+    s.out_buf[..wire::TAGGED_PROPOSAL_HDR].copy_from_slice(&cid.to_le_bytes());
     wire::encode_qprop_header(
-        &mut s.out_buf[..wire::QPROP_HEADER_LEN],
+        &mut s.out_buf[wire::TAGGED_PROPOSAL_HDR..wire::QPROP_TAGGED_HDR_LEN],
         wire::QOP_KAFKA_GROUP_MEMBER,
         0,
         0,
     );
-    let mut o = wire::QPROP_UNTAGGED_HDR_LEN;
+    let mut o = wire::QPROP_TAGGED_HDR_LEN;
     s.out_buf[o..o + 2].copy_from_slice(&(nl as u16).to_le_bytes());
     o += 2;
     s.out_buf[o..o + nl].copy_from_slice(&name[..nl]);
@@ -3199,7 +3291,13 @@ unsafe fn propose_group_member(
     // on one partition. Routed, not ownership-gated: the member joined
     // HERE, and the record must land whatever this node's placement is.
     let shard = wire::shard_kafka_group(TENANT_UNRESOLVED, &name[..nl]);
-    if emit_keyed_unowned(sys, s.out_proposals, &s.view, shard, &s.out_buf[..total]) {
+    if emit_keyed_unowned(
+        sys,
+        s.out_proposals_tagged,
+        &s.view,
+        shard,
+        &s.out_buf[..total],
+    ) {
         s.kafka_group_members_proposed = s.kafka_group_members_proposed.wrapping_add(1);
         s.proposals_emitted = s.proposals_emitted.wrapping_add(1);
         s.hb_prop = s.hb_prop.wrapping_add(1);
@@ -3207,8 +3305,8 @@ unsafe fn propose_group_member(
 }
 
 #[cfg(feature = "kafka")]
-/// Replicate any group generation that has advanced since we last
-/// proposed it.
+/// Propose what the log does not hold yet of each group: a generation
+/// that has advanced, and members' assignments.
 ///
 /// A SWEEP rather than an emission at each bump site, because the
 /// generation moves on three separate paths — join, leave, and the bulk
@@ -3217,43 +3315,59 @@ unsafe fn propose_group_member(
 /// to propose from. Reconciling in one place cannot miss a path that a
 /// future fourth mutation site would also have to remember.
 ///
-/// Safe to repeat: apply raises the generation to a MAXIMUM, so a
-/// duplicate or out-of-order record converges on the same value.
+/// Run once a second, and a record is proposed by each run until it
+/// applies: one refused or lost on the way would otherwise leave a
+/// successor free to issue the same generation again. Safe to repeat:
+/// apply raises the generation to a MAXIMUM, so a duplicate or
+/// out-of-order record converges on the same value.
 ///
 /// # Safety
 /// Caller must hold an exclusive `&mut ModuleState` and supply a valid
 /// `&SyscallTable`.
-unsafe fn reconcile_group_generations(s: &mut ModuleState, sys: &SyscallTable) {
+unsafe fn reconcile_groups(s: &mut ModuleState, sys: &SyscallTable) {
     for gi in 0..KGROUPS {
         let mut name = [0u8; KG_NAME];
         let Some((nl, generation)) = consumers::group_snapshot(&s.consumers, gi, &mut name) else {
             continue;
         };
-        if generation <= s.gen_proposed[gi] {
+        for mi in 0..KGROUP_MEMBERS {
+            if consumers::assignment_unlogged(&s.consumers, gi, mi) {
+                let mut id = [0u8; KG_NAME];
+                let mut assign = [0u8; KG_META];
+                let il = consumers::member_id_into(&s.consumers, gi, mi, &mut id);
+                let al = consumers::member_assignment_into(&s.consumers, gi, mi, &mut assign);
+                propose_group_member(s, sys, gi, &id[..il], &assign[..al]);
+            }
+        }
+        if generation <= consumers::generation_logged(&s.consumers, gi) {
             continue;
         }
         let body_len = 2 + nl + 4;
-        let total = wire::QPROP_UNTAGGED_HDR_LEN + body_len;
+        let total = wire::QPROP_TAGGED_HDR_LEN + body_len;
         if total > s.out_buf.len() {
             continue;
         }
+        let cid = correlate::issue(&mut s.correlate);
+        s.out_buf[..wire::TAGGED_PROPOSAL_HDR].copy_from_slice(&cid.to_le_bytes());
         wire::encode_qprop_header(
-            &mut s.out_buf[..wire::QPROP_HEADER_LEN],
+            &mut s.out_buf[wire::TAGGED_PROPOSAL_HDR..wire::QPROP_TAGGED_HDR_LEN],
             wire::QOP_KAFKA_GROUP_GEN,
             0,
             0,
         );
-        let ob = wire::QPROP_UNTAGGED_HDR_LEN;
+        let ob = wire::QPROP_TAGGED_HDR_LEN;
         s.out_buf[ob..ob + 2].copy_from_slice(&(nl as u16).to_le_bytes());
         s.out_buf[ob + 2..ob + 2 + nl].copy_from_slice(&name[..nl]);
         s.out_buf[ob + 2 + nl..ob + 2 + nl + 4].copy_from_slice(&generation.to_le_bytes());
         // Keyed to the group's shard, as every other group record is.
         let shard = wire::shard_kafka_group(TENANT_UNRESOLVED, &name[..nl]);
-        if emit_keyed_unowned(sys, s.out_proposals, &s.view, shard, &s.out_buf[..total]) {
-            // Record only on a successful write: a dropped proposal must
-            // be retried, or the generation this coordinator issued is
-            // never replicated and a successor could reissue it.
-            s.gen_proposed[gi] = generation;
+        if emit_keyed_unowned(
+            sys,
+            s.out_proposals_tagged,
+            &s.view,
+            shard,
+            &s.out_buf[..total],
+        ) {
             s.kafka_group_gen_proposed = s.kafka_group_gen_proposed.wrapping_add(1);
             s.proposals_emitted = s.proposals_emitted.wrapping_add(1);
             s.hb_prop = s.hb_prop.wrapping_add(1);
@@ -4801,11 +4915,71 @@ unsafe fn handle_kafka_heartbeat_leave(
     emit_kafka_response_outbuf(s, sys, conn_id, api_key, v, corr, p);
 }
 
+/// Propose one committed offset as part `part_index` of the OffsetCommit
+/// held in the inflight slot `gate`. Tagged, so its durability comes back
+/// as MSG_PROPOSAL_ASSIGNED -> ack registration -> MSG_ACK_EMIT, which is
+/// what releases the response. False: it was proposed nowhere.
+///
+/// # Safety
+/// `sys` must point at a live kernel syscall table.
+#[cfg(feature = "kafka")]
+#[expect(clippy::too_many_arguments, reason = "one offset's fields, by value")]
+unsafe fn propose_offset(
+    s: &mut ModuleState,
+    sys: &SyscallTable,
+    now: u64,
+    gate: Option<(usize, u32)>,
+    part_index: u8,
+    group: &[u8],
+    topic: &[u8],
+    partition: u16,
+    offset: i64,
+) -> bool {
+    let Some((ki, slot)) = gate else {
+        return false;
+    };
+    let packet_id = (ki as u16) | (u16::from(part_index) << 8);
+    let Some(cid) = correlate::allocate(&mut s.correlate, slot, packet_id, OP_KOFFSET, now) else {
+        return false;
+    };
+    let mut prop = [0u8; wire::QPROP_TAGGED_HDR_LEN + 2 + KG_NAME + 2 + KAFKA_MAX_TOPIC + 2 + 8];
+    let hdr = wire::QPROP_TAGGED_HDR_LEN;
+    prop[..wire::TAGGED_PROPOSAL_HDR].copy_from_slice(&cid.to_le_bytes());
+    wire::encode_qprop_header(
+        &mut prop[wire::TAGGED_PROPOSAL_HDR..hdr],
+        wire::QOP_KAFKA_OFFSET,
+        0,
+        0,
+    );
+    let mut q = hdr;
+    for field in [
+        &(group.len() as u16).to_le_bytes()[..],
+        group,
+        &(topic.len() as u16).to_le_bytes()[..],
+        topic,
+        &partition.to_le_bytes()[..],
+        &offset.to_le_bytes()[..],
+    ] {
+        prop[q..q + field.len()].copy_from_slice(field);
+        q += field.len();
+    }
+    // Committed offsets belong to the group coordinator's shard, so a
+    // group's offsets stay on one partition.
+    let shard = wire::shard_kafka_group(TENANT_UNRESOLVED, group);
+    if try_emit_keyed(sys, s.out_proposals_tagged, &s.view, shard, &prop[..q]) {
+        s.proposals_emitted = s.proposals_emitted.wrapping_add(1);
+        s.hb_prop = s.hb_prop.wrapping_add(1);
+        return true;
+    }
+    let _ = correlate::take(&mut s.correlate, cid);
+    false
+}
+
 #[cfg(feature = "kafka")]
 /// OffsetCommit (8, v0-v2). Stores every (topic, partition, offset) in
 /// the request, mirrors the structure back with per-partition error 0,
-/// and emits an untagged QOP_KAFKA_OFFSET per commit for durability
-/// (response is not durability-gated — see wire.rs).
+/// and emits a tagged QOP_KAFKA_OFFSET per commit; the response waits
+/// until all of them are durable.
 ///
 /// # Safety
 unsafe fn handle_kafka_offset_commit(
@@ -4925,88 +5099,38 @@ unsafe fn handle_kafka_offset_commit(
                 return;
             };
             off = o3;
-            consumers::offset_store(&mut s.consumers, &group[..gl], &topic[..tl], part as u16, o);
+            // Every requested offset is proposed, or answered with an error
+            // its client can act on: success for one that went nowhere
+            // would be a commit the client never repeats.
+            let err = if !consumers::offset_store(
+                &mut s.consumers,
+                &group[..gl],
+                &topic[..tl],
+                part as u16,
+                o,
+            ) {
+                KERR_OFFSET_TABLE_FULL
+            } else if propose_offset(
+                s,
+                sys,
+                now,
+                gate,
+                gated_parts,
+                &group[..gl],
+                &topic[..tl],
+                part as u16,
+                o,
+            ) {
+                gated_parts += 1;
+                KERR_NONE
+            } else {
+                s.kafka_offset_refused = s.kafka_offset_refused.wrapping_add(1);
+                refusal::kafka_offset_error(refusal::REFUSED_THROTTLED)
+            };
             s.out_buf[p..p + 4].copy_from_slice(&part.to_be_bytes());
             p += 4;
-            s.out_buf[p..p + 2].copy_from_slice(&0i16.to_be_bytes());
+            s.out_buf[p..p + 2].copy_from_slice(&err.to_be_bytes());
             p += 2;
-        }
-        // Durability: one QOP_KAFKA_OFFSET per (topic) high-water — emit
-        // per partition would multiply proposals; commit the LAST
-        // partition's offset per topic is wrong, so emit per partition
-        // above instead: build here from the stored values.
-        for i in 0..consumers::OFFSET_SLOTS {
-            let Some((ofs_partition, ofs_offset)) =
-                consumers::offset_at(&s.consumers, i, &group[..gl], &topic[..tl])
-            else {
-                continue;
-            };
-            let hdr = wire::QPROP_HEADER_LEN;
-            let body_len = 2 + gl + 2 + tl + 2 + 8;
-            if hdr + body_len > s.out_buf.len() {
-                continue;
-            }
-            // Build the proposal in a stack buffer — out_buf holds the
-            // in-progress response.
-            let mut prop = [0u8; 200];
-            wire::encode_qprop_header(&mut prop[..hdr], wire::QOP_KAFKA_OFFSET, 0, 0);
-            let mut q = hdr;
-            prop[q..q + 2].copy_from_slice(&(gl as u16).to_le_bytes());
-            q += 2;
-            prop[q..q + gl].copy_from_slice(&group[..gl]);
-            q += gl;
-            prop[q..q + 2].copy_from_slice(&(tl as u16).to_le_bytes());
-            q += 2;
-            prop[q..q + tl].copy_from_slice(&topic[..tl]);
-            q += tl;
-            prop[q..q + 2].copy_from_slice(&ofs_partition.to_le_bytes());
-            q += 2;
-            prop[q..q + 8].copy_from_slice(&ofs_offset.to_le_bytes());
-            q += 8;
-            // Committed offsets belong to the group coordinator's
-            // shard, so a group's offsets stay on one partition.
-            let shard = wire::shard_kafka_group(TENANT_UNRESOLVED, &group[..gl]);
-            let mut emitted_gated = false;
-            if let Some((ki, slot)) = gate {
-                if gated_parts < u8::MAX {
-                    // Tagged, so durability comes back as
-                    // MSG_PROPOSAL_ASSIGNED -> ack registration ->
-                    // MSG_ACK_EMIT, which is what releases the response.
-                    let packet_id = (ki as u16) | ((gated_parts as u16) << 8);
-                    if let Some(cid) =
-                        correlate::allocate(&mut s.correlate, slot, packet_id, OP_KOFFSET, now)
-                    {
-                        let mut tagged = [0u8; 208];
-                        tagged[0..8].copy_from_slice(&cid.to_le_bytes());
-                        tagged[8..8 + q].copy_from_slice(&prop[..q]);
-                        if try_emit_keyed(
-                            sys,
-                            s.out_proposals_tagged,
-                            &s.view,
-                            shard,
-                            &tagged[..8 + q],
-                        ) {
-                            s.proposals_emitted = s.proposals_emitted.wrapping_add(1);
-                            s.hb_prop = s.hb_prop.wrapping_add(1);
-                            gated_parts += 1;
-                            emitted_gated = true;
-                        } else {
-                            let _ = correlate::take(&mut s.correlate, cid);
-                        }
-                    }
-                }
-            }
-            if !emitted_gated {
-                // No slot or no correlation free: fall back to the
-                // previous ungated emit rather than dropping the
-                // commit, and count it — the guarantee does not hold
-                // for these and that must be visible.
-                if try_emit_keyed(sys, s.out_proposals, &s.view, shard, &prop[..q]) {
-                    s.proposals_emitted = s.proposals_emitted.wrapping_add(1);
-                    s.hb_prop = s.hb_prop.wrapping_add(1);
-                    s.kafka_offset_ungated = s.kafka_offset_ungated.wrapping_add(1);
-                }
-            }
         }
     }
     // Park the response when anything was gated; otherwise answer now.
@@ -5039,9 +5163,12 @@ unsafe fn handle_kafka_offset_commit(
                 }
                 true
             } else {
-                // Larger than a slot can park. Answer now and count it.
+                // Larger than a slot can park: none of it may claim success
+                // before it is durable.
                 store::inflight_free(&mut s.store, ki);
-                s.kafka_offset_ungated = s.kafka_offset_ungated.wrapping_add(1);
+                s.kafka_offset_refused = s.kafka_offset_refused.wrapping_add(1);
+                let err = refusal::kafka_offset_error(refusal::REFUSED_THROTTLED);
+                let _ = refusal::offset_commit_fail(&mut s.out_buf[..p], err);
                 false
             }
         }
@@ -5359,7 +5486,12 @@ unsafe fn amqp_delivery_pump(s: &mut ModuleState, sys: &SyscallTable) {
 /// frame is never longer than the entry that held it.
 const APPLY_TOPIC_ROOM: usize = {
     let publish = wire::ENVELOPE_HDR + wire::RAFT_ENTRY_MAX;
-    let will = 2 * wire::ENVELOPE_HDR + 9 + MAX_WILL_TOPIC + MAX_WILL_PAYLOAD + 4;
+    let will = 2 * wire::ENVELOPE_HDR
+        + wire::TOPIC_PUBLISH_HDR
+        + 1
+        + MAX_WILL_TOPIC
+        + MAX_WILL_PAYLOAD
+        + 4;
     if publish > will {
         publish
     } else {
@@ -5382,8 +5514,7 @@ unsafe fn has_room(sys: &SyscallTable, chan: i32, len: usize) -> bool {
 ///
 /// The apply path asks `messaging` for dedup checks, retained writes and
 /// offline ops — through the outbox, which must have room for an entry's
-/// worth — files a SUBSCRIBE's retained read, which needs a free read
-/// slot, and writes the topic bus (fan-out) and the control-plane bus
+/// worth — and writes the topic bus (fan-out) and the control-plane bus
 /// directly; a handler has no way to defer half its effects. Checking all
 /// before the entry is consumed is what keeps apply-derived state and the
 /// committed log in step: a module advances only on a committed output,
@@ -5402,13 +5533,10 @@ unsafe fn outputs_ready_for_apply(s: &ModuleState, sys: &SyscallTable) -> bool {
             )
     };
     // What it asks of `messaging` waits in the outbox, which must have
-    // room for an entry's worth; a SUBSCRIBE files a retained read, and a
-    // QoS 1/2 PUBLISH a stash, which must never be refused: a stash frees
-    // on its verdict and the topic bus, never on a client.
-    edges
-        && messaging_room(s, APPLY_ROOM)
-        && s.mflow.reads_free() > 0
-        && correlate::stash_free(&s.correlate) > 0
+    // room for an entry's worth; a QoS 1/2 PUBLISH files a stash, which
+    // must never be refused: a stash frees on its verdict and the topic
+    // bus, never on a client.
+    edges && messaging_room(s, APPLY_ROOM) && correlate::stash_free(&s.correlate) > 0
 }
 
 /// Wire-envelope emit (fluxor `[mtype][len][payload]` format) for non-codec
@@ -5590,7 +5718,7 @@ unsafe fn request_messaging(s: &mut ModuleState, sys: &SyscallTable) {
         let Some(req) = s.mflow.next_request(room, stream_of) else {
             return;
         };
-        let mut p = [0u8; 11 + mflow::FLOW_PATTERN_MAX + 6];
+        let mut p = [0u8; 11 + mflow::FLOW_PATTERN_MAX + 10];
         let (mt, n) = match req {
             mflow::Request::Read { read, max } => {
                 let r = s.mflow.read(read);
@@ -5603,7 +5731,8 @@ unsafe fn request_messaging(s: &mut ModuleState, sys: &SyscallTable) {
                 let tail = 11 + pat.len();
                 p[tail..tail + 4].copy_from_slice(&r.next.to_le_bytes());
                 p[tail + 4..tail + 6].copy_from_slice(&max.to_le_bytes());
-                (wire::MSG_RETAINED_READ, tail + 6)
+                p[tail + 6..tail + 10].copy_from_slice(&r.sub_id.to_le_bytes());
+                (wire::MSG_RETAINED_READ, tail + 10)
             }
             mflow::Request::Drain { session, max } => {
                 p[0..4].copy_from_slice(&session.to_le_bytes());
@@ -5866,10 +5995,8 @@ unsafe fn finalise_stash(s: &mut ModuleState, sys: &SyscallTable, stash_idx: usi
             //   [pub_qos:u8][packet_id:u16 BE][stream_hash:u64 LE]
             //   [session_generation:u32 LE][retain:u8][topic_len:u16 BE]
             //   [topic][user_props_count:u8][per prop ...][payload]
-            // Build the MSG_TOPIC_PUBLISH envelope topic_engine expects:
-            //   [tenant:u32 LE][qos:u8][from:u8][topic_len:u16 LE][topic]
-            //   [user_props_count:u8][per prop ...][payload]
-            // The tenant is `TENANT_UNRESOLVED` (below).
+            // It goes to topic_engine as MSG_TOPIC_PUBLISH, under the tenant
+            // `TENANT_UNRESOLVED` (below).
             let stash_env = correlate::stash_env(&s.correlate, stash_idx);
             let pub_qos = stash_env[0] & 0x03;
             let topic_len = u16::from_be_bytes([stash_env[16], stash_env[17]]) as usize;
@@ -5879,7 +6006,7 @@ unsafe fn finalise_stash(s: &mut ModuleState, sys: &SyscallTable, stash_idx: usi
             }
             let up_off = 18 + topic_len;
             let stash_slice = &stash_env[..env_len];
-            let Some(up_len) = user_props_block_len(&stash_slice[up_off..env_len]) else {
+            let Some(up_len) = wire::user_props_block_len(&stash_slice[up_off..env_len]) else {
                 correlate::stash_release(&mut s.correlate, stash_idx);
                 return true;
             };
@@ -5889,7 +6016,10 @@ unsafe fn finalise_stash(s: &mut ModuleState, sys: &SyscallTable, stash_idx: usi
                 return true;
             }
             let payload_len = env_len - payload_off;
-            let topic_pub_len = 4 + 1 + 1 + 2 + topic_len + up_len + payload_len;
+            let mut publisher = [0u8; 8];
+            publisher.copy_from_slice(&stash_env[3..11]);
+            let retain = stash_env[15] != 0;
+            let topic_pub_len = wire::TOPIC_PUBLISH_HDR + topic_len + up_len + payload_len;
             if topic_pub_len > s.out_buf.len() {
                 correlate::stash_release(&mut s.correlate, stash_idx);
                 return true;
@@ -5898,17 +6028,26 @@ unsafe fn finalise_stash(s: &mut ModuleState, sys: &SyscallTable, stash_idx: usi
             // so no per-session tenant is reachable here. See
             // `TENANT_UNRESOLVED`.
             let tenant: TenantId = TENANT_UNRESOLVED;
-            s.out_buf[0..4].copy_from_slice(&tenant.to_le_bytes());
-            s.out_buf[4] = pub_qos;
-            s.out_buf[5] = correlate::stash_from(&s.correlate, stash_idx);
-            s.out_buf[6..8].copy_from_slice(&(topic_len as u16).to_le_bytes());
+            let mut hdr = [0u8; wire::TOPIC_PUBLISH_HDR];
+            wire::encode_topic_publish_hdr(
+                &mut hdr,
+                &wire::TopicPublish {
+                    tenant,
+                    qos: pub_qos,
+                    retain,
+                    from: correlate::stash_from(&s.correlate, stash_idx),
+                    topic_len: topic_len as u16,
+                    publisher: u64::from_le_bytes(publisher),
+                },
+            );
+            s.out_buf[..hdr.len()].copy_from_slice(&hdr);
             // topic + user_props + payload sit contiguous in the stash
             // starting at offset 18; a single copy reproduces the
-            // downstream layout (offset 8 of out_buf).
+            // downstream layout behind the header.
             let src = correlate::stash_env(&s.correlate, stash_idx)
                 .as_ptr()
                 .add(18);
-            let dst = s.out_buf.as_mut_ptr().add(8);
+            let dst = s.out_buf.as_mut_ptr().add(hdr.len());
             core::ptr::copy_nonoverlapping(src, dst, topic_len + up_len + payload_len);
             if try_emit(
                 sys,
@@ -6008,10 +6147,6 @@ unsafe fn try_deliver_reply(s: &mut ModuleState, sys: &SyscallTable, env: &[u8])
     }
     try_deliver(s, sys, env)
 }
-
-/// On the QoS byte of a `MSG_TOPIC_DELIVER` envelope: what a new
-/// subscription found retained, sent with RETAIN set (MQTT 3.1.1 §3.3.1.3).
-const DLV_RETAINED: u8 = 0x10;
 
 /// A delivery's origin as the park records it.
 const fn park_code(from: order::From) -> u8 {
@@ -6146,6 +6281,7 @@ unsafe fn spill_session(
 ///
 /// # Safety
 unsafe fn try_deliver(s: &mut ModuleState, sys: &SyscallTable, env: &[u8]) -> DeliverResult {
+    let now = dev_millis(sys);
     let plen = env.len();
     if plen < 14 {
         return DeliverResult::Dropped;
@@ -6210,7 +6346,7 @@ unsafe fn try_deliver(s: &mut ModuleState, sys: &SyscallTable, env: &[u8]) -> De
     let up_len = if up_off_env >= plen {
         0
     } else {
-        user_props_block_len(&env[up_off_env..plen]).unwrap_or(0)
+        wire::user_props_block_len(&env[up_off_env..plen]).unwrap_or(0)
     };
     let payload_start = up_off_env + up_len;
     if payload_start > plen {
@@ -6242,6 +6378,11 @@ unsafe fn try_deliver(s: &mut ModuleState, sys: &SyscallTable, env: &[u8]) -> De
         }
     }
     if s.pid_entry_credits <= 0 || s.pid_byte_credits < body_cost {
+        return DeliverResult::Waits(order::Waits::Edge);
+    }
+    // Every record slot is taken by one no log has yet: this one's will be
+    // free soon, and the delivery is reconstructible if it waits for it.
+    if sub_qos > 0 && s.log_deliveries != 0 && !s.records.takes_delivery(now) {
         return DeliverResult::Waits(order::Waits::Edge);
     }
     // A session's deliveries leave half its in-flight table to its own
@@ -6310,7 +6451,7 @@ unsafe fn try_deliver(s: &mut ModuleState, sys: &SyscallTable, env: &[u8]) -> De
         payload_len,
     );
 
-    let flags = (sub_qos << 1) | u8::from(env[4] & DLV_RETAINED != 0);
+    let flags = (sub_qos << 1) | u8::from(env[4] & wire::DELIVERY_RETAIN != 0);
     let mut body = [0u8; BUF_SIZE];
     body[..body_len].copy_from_slice(&s.out_buf[..body_len]);
     let emitted = offer_codec_response(
@@ -6330,10 +6471,10 @@ unsafe fn try_deliver(s: &mut ModuleState, sys: &SyscallTable, env: &[u8]) -> De
             // survives the worker that sent it.
             log_delivery(
                 s,
-                sys,
+                now,
                 session_slot,
                 sub_packet_id,
-                sub_qos,
+                flags,
                 &body[..body_len],
             );
             sessions::note_delivery(&mut s.sessions, session_slot);
@@ -6443,6 +6584,7 @@ fn op_names_no_session(op: u8) -> bool {
             | wire::QOP_KAFKA_GROUP_GEN
             | wire::QOP_KAFKA_GROUP_MEMBER
             | wire::QOP_AMQP_PUBLISH
+            | wire::QOP_NODE_PRESENT
     )
 }
 
@@ -6499,6 +6641,12 @@ unsafe fn apply_committed_op(
             return session_ops::apply_filters(s, sys, p, subscribe, body_start, body_end);
         }
         wire::QOP_PUBREL => apply_qop_pubrel(s, sys, p.tenant, body_start, body_end),
+        wire::QOP_NODE_PRESENT => {
+            if let Some(&node) = s.in_buf[body_start..body_end].first() {
+                let at = usize::from(s.applying_partition);
+                s.presence.beat(at, node, s.self_id);
+            }
+        }
         wire::QOP_PUBLISH => apply_qop_publish(s, sys, p.tenant, body_start, body_end, p.version),
         // Committed Kafka batches / AMQP messages land in the apply-side
         // message store, which Kafka Fetch and AMQP Basic.Get serve from.
@@ -6660,28 +6808,35 @@ unsafe fn fire_will(s: &mut ModuleState, sys: &SyscallTable, tenant: TenantId, i
     let mut will_payload = [0u8; MAX_WILL_PAYLOAD];
     sessions::will_topic_into(&s.sessions, i, &mut will_topic);
     sessions::will_payload_into(&s.sessions, i, &mut will_payload);
-    // MSG_TOPIC_PUBLISH envelope shape (matches apply_qop_publish QoS 0
-    // path so topic_engine fan-out is identical):
-    //   [tenant:u32 LE][pub_qos:u8][from:u8][topic_len:u16 LE]
-    //   [topic][user_props_count:u8][payload]
-    // Will-fired publishes carry no user properties (the Will
+    // The same MSG_TOPIC_PUBLISH as apply_qop_publish's QoS 0 path, so
+    // topic_engine fan-out is identical. Will-fired publishes carry no user properties (the Will
     // properties in CONNECT are not stored on the Session), so the
     // user_props block is a single zero byte.
-    let dlv_total = 4 + 1 + 1 + 2 + topic_len + 1 + payload_len;
+    let topic_at = wire::TOPIC_PUBLISH_HDR;
+    let dlv_total = topic_at + topic_len + 1 + payload_len;
     if dlv_total <= s.out_buf.len() {
-        s.out_buf[0..4].copy_from_slice(&tenant.to_le_bytes());
-        s.out_buf[4] = pub_qos;
-        s.out_buf[5] = from;
-        s.out_buf[6..8].copy_from_slice(&(topic_len as u16).to_le_bytes());
+        let mut hdr = [0u8; wire::TOPIC_PUBLISH_HDR];
+        wire::encode_topic_publish_hdr(
+            &mut hdr,
+            &wire::TopicPublish {
+                tenant,
+                qos: pub_qos,
+                retain,
+                from,
+                topic_len: topic_len as u16,
+                publisher: sessions::stream_hash(&s.sessions, i),
+            },
+        );
+        s.out_buf[..topic_at].copy_from_slice(&hdr);
         core::ptr::copy_nonoverlapping(
             will_topic.as_ptr(),
-            s.out_buf.as_mut_ptr().add(8),
+            s.out_buf.as_mut_ptr().add(topic_at),
             topic_len,
         );
-        s.out_buf[8 + topic_len] = 0;
+        s.out_buf[topic_at + topic_len] = 0;
         core::ptr::copy_nonoverlapping(
             will_payload.as_ptr(),
-            s.out_buf.as_mut_ptr().add(8 + topic_len + 1),
+            s.out_buf.as_mut_ptr().add(topic_at + topic_len + 1),
             payload_len,
         );
         try_emit(
@@ -6718,48 +6873,76 @@ unsafe fn fire_will(s: &mut ModuleState, sys: &SyscallTable, tenant: TenantId, i
     }
 }
 
-/// File a subscription with topic_engine (`wire::MSG_TOPIC_SUBSCRIBE`),
-/// under this worker, as carried by the raft partition `from` names.
-///
-/// # Safety
-/// `sys` must be the live kernel syscall table.
-#[expect(clippy::too_many_arguments, reason = "one record's fields, by value")]
-unsafe fn emit_subscribe(
-    s: &mut ModuleState,
-    sys: &SyscallTable,
-    tenant: TenantId,
-    session_slot: u32,
-    stream_hash: StreamHash,
-    qos: u8,
-    from: u8,
-    filter: &[u8],
-) {
-    let total = 12 + filter.len() + 9;
-    if total > s.out_buf.len() {
-        return;
-    }
-    s.out_buf[0..4].copy_from_slice(&tenant.to_le_bytes());
-    s.out_buf[4..8].copy_from_slice(&session_slot.to_le_bytes());
-    s.out_buf[8] = qos;
-    // The worker holding the session: topic_engine delivers to its port
-    // (MSG_TOPIC_MOVE re-points it when the session moves).
-    s.out_buf[9] = s.worker_id;
-    s.out_buf[10..12].copy_from_slice(&(filter.len() as u16).to_le_bytes());
-    core::ptr::copy_nonoverlapping(
-        filter.as_ptr(),
-        s.out_buf.as_mut_ptr().add(12),
-        filter.len(),
-    );
-    let tail = 12 + filter.len();
-    s.out_buf[tail..tail + 8].copy_from_slice(&stream_hash.to_le_bytes());
-    s.out_buf[tail + 8] = from;
-    try_emit(
-        sys,
-        s.out_topic,
-        wire::MSG_TOPIC_SUBSCRIBE,
-        &s.out_buf[..total],
-    );
+/// A `wire::MSG_TOPIC_SUBSCRIBE` being written: filters filed with
+/// topic_engine under this worker.
+struct Subscribe {
+    b: [u8; BUF_SIZE],
+    len: usize,
 }
+
+impl Subscribe {
+    /// For the session `stream_hash` names, at `session_slot` here or
+    /// `SESSION_SLOT_REMOTE`, as carried by the raft partition `from` names.
+    /// With `answer` it comes back as `wire::MSG_TOPIC_SUBSCRIBED`.
+    fn new(
+        s: &ModuleState,
+        tenant: TenantId,
+        session_slot: u32,
+        stream_hash: StreamHash,
+        cid: u64,
+        from: u8,
+        answer: bool,
+    ) -> Self {
+        let mut b = [0u8; BUF_SIZE];
+        b[..4].copy_from_slice(&tenant.to_le_bytes());
+        b[4..8].copy_from_slice(&session_slot.to_le_bytes());
+        b[8..16].copy_from_slice(&stream_hash.to_le_bytes());
+        b[wire::TOPIC_SUBSCRIBE_CID..][..8].copy_from_slice(&cid.to_le_bytes());
+        // topic_engine delivers to the port of the worker holding the
+        // session (MSG_TOPIC_MOVE re-points it when the session moves).
+        b[wire::TOPIC_SUBSCRIBE_WORKER] = s.worker_id;
+        b[wire::TOPIC_SUBSCRIBE_FROM] = from;
+        b[wire::TOPIC_SUBSCRIBE_ANSWER] = u8::from(answer);
+        Self {
+            b,
+            len: wire::TOPIC_SUBSCRIBE_HDR,
+        }
+    }
+
+    /// Add a filter; one whose `code` is not 0 only keeps its place.
+    fn filter(&mut self, code: u8, options: u8, sub_id: u32, filter: &[u8]) {
+        let to = self.len + wire::TOPIC_FILTER_HDR + filter.len();
+        let Some(at) = self.b.get_mut(self.len..to) else {
+            return;
+        };
+        let id = sub_id.to_le_bytes();
+        let n = (filter.len() as u16).to_le_bytes();
+        let h = [code, options, id[0], id[1], id[2], id[3], n[0], n[1]];
+        for (d, v) in at.iter_mut().zip(h.iter().chain(filter)) {
+            *d = *v;
+        }
+        self.len = to;
+    }
+
+    /// Send it; `false` when the topic bus has no room.
+    ///
+    /// # Safety
+    /// `sys` must be the live kernel syscall table.
+    unsafe fn send(&self, s: &ModuleState, sys: &SyscallTable) -> bool {
+        try_emit(
+            sys,
+            s.out_topic,
+            wire::MSG_TOPIC_SUBSCRIBE,
+            &self.b[..self.len],
+        )
+    }
+}
+
+/// The largest of one is a full SUBSCRIBE entry's: each filter takes four
+/// bytes there at the least, and [`wire::TOPIC_FILTER_HDR`] and a byte here.
+const _: () = assert!(
+    wire::TOPIC_SUBSCRIBE_HDR + wire::RAFT_ENTRY_MAX / 4 * (wire::TOPIC_FILTER_HDR + 1) <= BUF_SIZE
+);
 
 /// What session slot `si` was owed goes with the session that ended there:
 /// its offline queue, what is asked of `messaging` for it, and what it has
@@ -7028,7 +7211,7 @@ unsafe fn apply_qop_publish(
         if up_off > slice_end {
             return;
         }
-        let n = user_props_block_len(&s.in_buf[up_off..slice_end]).unwrap_or(0);
+        let n = wire::user_props_block_len(&s.in_buf[up_off..slice_end]).unwrap_or(0);
         if n == 0 || up_off + n > slice_end {
             return;
         }
@@ -7168,22 +7351,27 @@ unsafe fn apply_qop_publish(
     if pub_qos == 0 {
         // QoS 0 carries no duplicate contract, so it fans out directly
         // with no dedupe round-trip.
-        // MSG_TOPIC_PUBLISH wire shape (matches what topic_engine
-        // reads):
-        //   [tenant:u32 LE][pub_qos:u8][from:u8][topic_len:u16 LE]
-        //   [topic][user_props_count:u8][per prop ...][payload]
         // For V1 entries `up_len == 0` and we emit a single zero byte
         // for the count — topic_engine and the down-stream
         // MSG_TOPIC_DELIVER consumer always see a present (possibly
         // empty) user_props block.
         let placeholder_up_len = if up_len > 0 { up_len } else { 1 };
-        let topic_pub_len = 4 + 1 + 1 + 2 + topic_len + placeholder_up_len + payload_len;
+        let topic_dst = wire::TOPIC_PUBLISH_HDR;
+        let topic_pub_len = topic_dst + topic_len + placeholder_up_len + payload_len;
         if topic_pub_len <= s.out_buf.len() {
-            s.out_buf[0..4].copy_from_slice(&tenant.to_le_bytes());
-            s.out_buf[4] = pub_qos;
-            s.out_buf[5] = from;
-            s.out_buf[6..8].copy_from_slice(&(topic_len as u16).to_le_bytes());
-            let topic_dst = 8;
+            let mut hdr = [0u8; wire::TOPIC_PUBLISH_HDR];
+            wire::encode_topic_publish_hdr(
+                &mut hdr,
+                &wire::TopicPublish {
+                    tenant,
+                    qos: pub_qos,
+                    retain,
+                    from,
+                    topic_len: topic_len as u16,
+                    publisher: stream_hash,
+                },
+            );
+            s.out_buf[..topic_dst].copy_from_slice(&hdr);
             core::ptr::copy_nonoverlapping(
                 s.in_buf.as_ptr().add(topic_off),
                 s.out_buf.as_mut_ptr().add(topic_dst),
@@ -7413,6 +7601,13 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // ── Phase 1b: SessionCtrlV1 from the anchor ──
         worked += worker::handle_ctrl(s, sys, now);
 
+        // ── Phase 1c: the last step's delivery records ──
+        //
+        // Ahead of the clients' publishes, which share the port: left to
+        // the room those leave, records fall behind, deliveries wait for
+        // them, and apply waits for the deliveries.
+        worked += propose_records(s, sys, now) as u32;
+
         // ── Phase 2: process codec proposals (envelope-framed) ──
         //
         // Wire format on codec_in: wire envelope `[mtype:u8][len:u16 LE][payload]`
@@ -7447,6 +7642,8 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     s.hb_prop = s.hb_prop.wrapping_add(1);
                 }
             }
+            s.apply_behind = s.apply_lag.behind(now);
+            s.apply_waits = s.apply_waits.wrapping_add(u32::from(s.apply_behind));
             let codec_budget = if s.prop_hold_len > 0 { 0 } else { 32 };
             for _ in 0..codec_budget {
                 // One of this step's proposals is held now: as above.
@@ -7695,7 +7892,8 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                                     continue;
                                 }
                                 let up_off = 4 + topic_len;
-                                let Some(up_len) = user_props_block_len(&body[up_off..]) else {
+                                let Some(up_len) = wire::user_props_block_len(&body[up_off..])
+                                else {
                                     s.publishes_throttled = s.publishes_throttled.wrapping_add(1);
                                     dev_log(sys, 2, b"[sess] pub props unparsable".as_ptr(), 27);
                                     continue;
@@ -8106,7 +8304,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                                             );
                                             log_deliver_ack(
                                                 s,
-                                                sys,
+                                                now,
                                                 si,
                                                 packet_id,
                                                 replay::ACK_RELEASED,
@@ -8310,7 +8508,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                                         sessions::inflight_release(&mut s.sessions, si, ii);
                                         log_deliver_ack(
                                             s,
-                                            sys,
+                                            now,
                                             si,
                                             packet_id,
                                             replay::ACK_COMPLETE,
@@ -8352,7 +8550,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                                         sessions::inflight_release(&mut s.sessions, si, ii);
                                         log_deliver_ack(
                                             s,
-                                            sys,
+                                            now,
                                             si,
                                             packet_id,
                                             replay::ACK_COMPLETE,
@@ -8646,6 +8844,8 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     }
                     snap::applied(s, entry_partition, entry_term, entry_index);
                     note_applied_entry(s, entry_partition, entry_index, entry_term);
+                    s.apply_lag
+                        .applied(entry_partition, entry_term, entry_index, now);
                     replay_release_floors(s);
                 }
                 wire_channels::discard_msg(sys, s.in_committed, plen);
@@ -8667,9 +8867,9 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // leader change can commit another one there, which must fail the
         // operation rather than acknowledge it.
         if s.in_assigned >= 0 {
-            // 32/tick, matching the proposal-side burst capacity — every
-            // tagged proposal produces exactly one assignment.
-            for _ in 0..32 {
+            // The proposal-side burst capacity — every tagged proposal, a
+            // client's or a delivery record, produces exactly one answer.
+            for _ in 0..32 + RECORDS_PER_STEP {
                 let poll = (sys.channel_poll)(s.in_assigned, 0x01);
                 if poll <= 0 || (poll as u32 & 0x01) == 0 {
                     break;
@@ -8682,7 +8882,10 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     // No assignment follows a refusal: free the
                     // correlation now and fail what waits on it.
                     if let Some(r) = refusal::decode_refused(&s.in_buf[..plen as usize]) {
-                        on_proposal_refused(s, sys, r);
+                        let unknown = r.status == refusal::REFUSED_OUTCOME_UNKNOWN;
+                        if !s.records.refused(r.correlation_id, unknown, now) {
+                            on_proposal_refused(s, sys, r);
+                        }
                     }
                     continue;
                 }
@@ -8694,6 +8897,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 let (cid, partition_id, wal_index, wal_term) =
                     wire::decode_proposal_assigned(&s.in_buf[..wire::PROPOSAL_ASSIGNED_LEN]);
                 s.hb_assigned = s.hb_assigned.wrapping_add(1);
+                s.apply_lag.assigned(partition_id, wal_term, wal_index);
                 match correlate::op_of(&s.correlate, cid) {
                     // Held until the entry applies, which answers it.
                     Some(op) if session_ops::answered_at_apply(op) => continue,
@@ -8702,6 +8906,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         let _ = correlate::take(&mut s.correlate, cid);
                         continue;
                     }
+                    None if s.records.assigned(cid) => continue,
                     _ => {}
                 }
                 let issued = correlate::issued_ms(&s.correlate, cid);
@@ -9294,7 +9499,11 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 // A park slot for one that waits on something shared, and
                 // room to queue one that waits on its client with what its
                 // session has parked.
-                if park_room(s) == 0 || !messaging_room(s, SPILL_ROOM) || !snap::takes_record(s) {
+                if park_room(s) == 0
+                    || !messaging_room(s, SPILL_ROOM)
+                    || !snap::takes_record(s)
+                    || !session_ops::subscribed(s, sys)
+                {
                     break;
                 }
                 let poll = (sys.channel_poll)(s.in_deliver, 0x01);
@@ -9308,6 +9517,13 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 dev_log(sys, 3, b"[sess] deliver rx".as_ptr(), 17);
                 if matches!(mt, wire::MSG_SNAP_RECORD | wire::MSG_SNAP_END) {
                     snap::on_export(s, sys, mt, usize::from(plen), false);
+                    continue;
+                }
+                if mt == wire::MSG_TOPIC_SUBSCRIBED {
+                    let n = usize::from(plen).min(s.in_buf.len());
+                    s.subscribed[..n].copy_from_slice(&s.in_buf[..n]);
+                    s.subscribed_len = n;
+                    s.subscribed_at = wire::TOPIC_SUBSCRIBE_HDR;
                     continue;
                 }
                 if mt != wire::MSG_TOPIC_DELIVER || plen < 14 {
@@ -9388,10 +9604,9 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         //   [session_slot:u32 LE][sub_qos:u8]
                         //   [topic_len:u16 LE][topic_bytes]
                         //   [payload_len:u32 LE][payload_bytes][from:u8]
+                        //   [sub_id:u32 LE]
                         // Build the MSG_TOPIC_DELIVER envelope this
-                        // session's try_deliver expects:
-                        //   [session_slot:u32][sub_qos:u8][from:u8][_pad:u8;2]
-                        //   [tenant:u32][topic_len:u16 LE][topic][payload]
+                        // session's try_deliver expects.
                         let tenant = u32::from_le_bytes([
                             s.in_buf[0],
                             s.in_buf[1],
@@ -9422,23 +9637,25 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                             continue;
                         }
 
-                        // MSG_TOPIC_DELIVER includes a (possibly empty)
-                        // user_props block between topic and payload —
-                        // item 6 contract. Retained deliveries carry
-                        // no user properties (the retained store doesn't
-                        // store them today), so the block is a single
-                        // zero-count byte.
-                        let dlv_total = 14 + topic_len + 1 + payload_len;
+                        // Retained deliveries carry no user properties
+                        // (the retained store doesn't store them today):
+                        // the block is its head, and the subscription's
+                        // identifier when it has one.
+                        let from = payload_off + payload_len;
+                        let sub_id = s.in_buf[..plen]
+                            .get(from + 1..from + 5)
+                            .and_then(|b| b.first_chunk::<4>())
+                            .map_or(0, |b| u32::from_le_bytes(*b));
+                        let head = if sub_id != 0 { wire::PROPS_SUB_ID } else { 0 };
+                        let head_len = wire::props_head_len(head);
+                        let dlv_total = 14 + topic_len + head_len + payload_len;
                         if dlv_total > MAX_PENDING_DLV {
                             continue;
                         }
                         let mut buf = [0u8; MAX_PENDING_DLV];
                         buf[0..4].copy_from_slice(&session_slot.to_le_bytes());
-                        buf[4] = sub_qos | DLV_RETAINED;
-                        buf[5] = s.in_buf[..plen]
-                            .get(payload_off + payload_len)
-                            .copied()
-                            .unwrap_or(0);
+                        buf[4] = sub_qos | wire::DELIVERY_RETAIN;
+                        buf[5] = s.in_buf[..plen].get(from).copied().unwrap_or(0);
                         buf[6..8].fill(0);
                         buf[8..12].copy_from_slice(&tenant.to_le_bytes());
                         buf[12..14].copy_from_slice(&(topic_len as u16).to_le_bytes());
@@ -9448,9 +9665,13 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         let src_topic = s.in_buf.as_ptr().add(19);
                         let dst_topic = buf.as_mut_ptr().add(14);
                         core::ptr::copy_nonoverlapping(src_topic, dst_topic, topic_len);
-                        buf[14 + topic_len] = 0;
+                        buf[14 + topic_len] = head;
+                        if sub_id != 0 {
+                            buf[15 + topic_len..19 + topic_len]
+                                .copy_from_slice(&sub_id.to_le_bytes());
+                        }
                         let src_payload = s.in_buf.as_ptr().add(payload_off);
-                        let dst_payload = buf.as_mut_ptr().add(14 + topic_len + 1);
+                        let dst_payload = buf.as_mut_ptr().add(14 + topic_len + head_len);
                         core::ptr::copy_nonoverlapping(src_payload, dst_payload, payload_len);
 
                         if !deliver_in_order(s, sys, &buf[..dlv_total], order::From::Retained) {
@@ -9816,7 +10037,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // failover already has.
         #[cfg(feature = "kafka")]
         if now.wrapping_sub(s.last_tick_ms) >= 1000 {
-            reconcile_group_generations(s, sys);
+            reconcile_groups(s, sys);
             publish_retention_floor(s, sys);
 
             // Time retention, swept on the 1 Hz tick rather than on
@@ -9881,6 +10102,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 (&b" spill="[..], s.deliveries_spilled),
                 (&b" toolarge="[..], s.publishes_too_large),
                 (&b" gated="[..], s.codec_gated),
+                (&b" awaits="[..], s.apply_waits),
                 (&b" ostall="[..], s.apply_output_stalls),
                 (&b" conn="[..], s.connects),
                 (&b" redir="[..], s.connects_redirected),
@@ -9908,6 +10130,8 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 (&b" swfwd="[..], s.worker.swaps_forwarded),
                 (&b" dlog="[..], s.deliver_logged),
                 (&b" dunlog="[..], s.deliver_unlogged),
+                (&b" dretry="[..], s.records.retried),
+                (&b" dunseen="[..], s.records.unseen),
                 (&b" ledger="[..], s.ledger.live() as u32),
                 (&b" redlv="[..], s.redelivered),
                 (&b" floorskip="[..], s.replay_floor_skipped),

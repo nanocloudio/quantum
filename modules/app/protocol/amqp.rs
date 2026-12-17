@@ -235,10 +235,12 @@ unsafe fn write_conn(sys: &SyscallTable, chan: i32, conn_id: wire::ConnId, bytes
     w > 0
 }
 
-fn find_conn(s: &mut Amqp, conn_id: wire::ConnId) -> usize {
+/// The slot of connection `conn_id`, given one if it has none. `None` when
+/// the table is full: a connection already being served keeps its slot.
+fn find_conn(s: &mut Amqp, conn_id: wire::ConnId) -> Option<usize> {
     for i in 0..ACONNS {
         if s.conns[i].active == 1 && s.conns[i].conn_id == conn_id {
-            return i;
+            return Some(i);
         }
     }
     for i in 0..ACONNS {
@@ -246,15 +248,10 @@ fn find_conn(s: &mut Amqp, conn_id: wire::ConnId) -> usize {
             s.conns[i] = AConn::zero();
             s.conns[i].conn_id = conn_id;
             s.conns[i].active = 1;
-            return i;
+            return Some(i);
         }
     }
-    // Table full: evict slot 0. Only a fraction of peer_router's client
-    // conns speak AMQP; the bench profile stays well inside 16.
-    s.conns[0] = AConn::zero();
-    s.conns[0].conn_id = conn_id;
-    s.conns[0].active = 1;
-    0
+    None
 }
 
 // ── Frame builders ──────────────────────────────────────────────────────────
@@ -1054,9 +1051,8 @@ pub unsafe fn on_frame(s: &mut Amqp, sys: &SyscallTable, mtype: u8, payload: &[u
         let conn_id = u16::from_le_bytes([s.frame[0], s.frame[1]]);
 
         // Connection closed: release this conn's reassembly + all its
-        // channel state, and tell session_processor to cancel the
-        // conn's push consumers (closes the conn_id-reuse cross-
-        // delivery hazard).
+        // channel state. The module tells session_processor, which cancels
+        // the conn's push consumers (`tell_closed`).
         if mtype == wire::MSG_CONN_CLOSED {
             for i in 0..ACONNS {
                 if s.conns[i].active == 1 && s.conns[i].conn_id == conn_id {
@@ -1064,19 +1060,23 @@ pub unsafe fn on_frame(s: &mut Amqp, sys: &SyscallTable, mtype: u8, payload: &[u
                     break;
                 }
             }
-            // Forward as MSG_CONN_CLOSED (NOT MSG_SESSION_DISCONNECT —
-            // that type already carries "MQTT DISCONNECT packet" on the
-            // shared codec_in fan-in). session_processor cancels this
-            // conn's push consumers on it.
-            let cb = conn_id.to_le_bytes();
-            forward(s.anchor, sys, wire::MSG_CONN_CLOSED, &cb);
             return;
         }
         if n <= CID {
             return;
         }
         let data_len = n - CID;
-        let ci = find_conn(s, conn_id);
+        let Some(ci) = find_conn(s, conn_id) else {
+            // Closed; a request the edge refuses is made again by its next
+            // record.
+            wire::channel_write_msg(
+                sys,
+                s.out_frames,
+                wire::MSG_CONN_CLOSE_REQUEST,
+                &conn_id.to_le_bytes(),
+            );
+            return;
+        };
 
         // Append to the conn's reassembly buffer.
         let have = s.conns[ci].len as usize;

@@ -480,7 +480,15 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
         // ── 3: control, directory, operator commands, anchor step ────
         for w in 0..2 {
-            worked += anchor::handle_ctrl(&mut s.anchor, sys, w, now);
+            let held = match usize::from(s.resp_held_len) {
+                0 => None,
+                // Only a production can wait for an answer on control.
+                _ if s.resp_held_mt != wire::MSG_ANCHOR_PRODUCTION => {
+                    Some((usize::from(s.resp_held_w), &[][..]))
+                }
+                n => Some((usize::from(s.resp_held_w), &s.resp_held[..n])),
+            };
+            worked += anchor::handle_ctrl(&mut s.anchor, sys, w, held, now);
         }
         worked += anchor::handle_dir(&mut s.anchor, sys);
         worked += anchor::handle_cmd(&mut s.anchor, sys, now);

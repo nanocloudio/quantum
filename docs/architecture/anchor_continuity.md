@@ -40,8 +40,11 @@ A worker's response is a PRODUCTION. The worker numbers them per
 session, from 1, and hands each to the anchor in the production envelope
 (`MSG_ANCHOR_PRODUCTION`, the delivery envelope's layout outbound):
 
-    [conn_id:u16 LE][session_id:16][session_epoch:u32 LE]
-    [production_id:u64 LE][inner_msg_type:u8][inner payload after conn_id]
+<p align="center">
+  <img src="../diagrams/production-envelope.svg"
+       alt="conn_id u16 at byte 0, session_id 16 bytes at 2, session_epoch u32 at 18, production_id u64 at 22, inner_msg_type u8 at 30, then the inner payload after its conn_id at 31. Little-endian."
+       width="920">
+</p>
 
 A production counts as GIVEN — the PUBACK, PUBREC or SUBACK the client is
 owed has been answered — only once it is inside the transport's
@@ -104,11 +107,11 @@ The transport carries the client's bytes, the delivery cursor and the
 records with the output bytes they carry. What the MQTT anchor adds is its
 own record, fixed 88 bytes, little-endian, CRC32-checked:
 
-    ["QAC1":4][session_id:16][epoch:u32][anchor_id:8][worker:u8]
-    [mqtt_version:u8][flags:u8][reserved=0:u8][tenant:u32][listener:u16]
-    [keepalive_s:u16][client_hash:u64][next_delivery:u64]
-    [next_production:u64][production_accepted:u64]
-    [checkpoint_delivery:u64][crc32:u32]
+<p align="center">
+  <img src="../diagrams/qac1-record.svg"
+       alt="The 88-byte QAC1 record: magic, session_id, epoch, anchor_id and worker; mqtt_version, flags, a reserved zero, tenant, listener, keepalive_s and client_hash; then next_delivery, next_production, production_accepted, checkpoint_delivery and a crc32."
+       width="920">
+</p>
 
 It is `AnchorConn`'s identity, binding and negotiated parameters plus the
 counters; the parser's partial frame and the hold are not in it, because
@@ -180,11 +183,11 @@ productions stand against the output the standby holds. So the
 replacement asks, on the SessionCtrlV1 sideband (session-scoped, the
 session header first):
 
-    MSG_ANCHOR_REANCHOR   [session_id:16][new_epoch:u32][anchor_id:8]
-                          [next_delivery:u64][bytes_held:u64]
-    MSG_ANCHOR_REANCHORED [session_id:16][new_epoch:u32][status:u8]
-                          [delivery_hw:u64][next_production:u64]
-                          [released:u64][released_bytes:u64]
+<p align="center">
+  <img src="../diagrams/reanchor-exchange.svg"
+       alt="The new anchor sends MSG_ANCHOR_REANCHOR, 44 bytes: session_id, new_epoch, anchor_id, next_delivery, bytes_held. The worker answers MSG_ANCHOR_REANCHORED, 53 bytes: session_id, new_epoch, status, delivery_hw, next_production, released, released_bytes."
+       width="920">
+</p>
 
 The worker decides with `reanchor_verdict`:
 
@@ -234,26 +237,22 @@ site's `topic_engine` nor a worker that held the session, so the site
 record carries what the session's delivery state is made of, in the same
 vocabulary:
 
-    ["QSS1":4][session_id:16][epoch:u32][source_site:u32][export_seq:u64]
-    [tenant:u32][stream_hash:u64][generation:u32][slot:u32][shard:u32]
-    [protocol:u8][keep_alive_ms:u32][next_msg_id:u32]
-    [session_expiry_s:u32][receive_maximum:u16]
-    [flags:u8][will_present:u8][will_qos:u8][will_retain:u8]
-    [will_delay_ms:u32][will_topic_len:u16][topic]
-    [will_payload_len:u16][payload]
-    [sub_count:u8]      × [qos:u8][options:u8][filter_len:u16][filter]
-    [inflight_count:u8] × QSR2's 28-byte in-flight entry
-    [owed_count:u8]     × [packet_id:u16 BE][qos:u8][released:u8]
-                          [generation:u32][body_len:u16][PUBLISH body]
-    [handoff tail: delivery_hw (the dedupe cursor), apply cursors]
-    [crc32:u32]
+<p align="center">
+  <img src="../diagrams/qss1-record.svg"
+       alt="The QSS1 record: identity, session parameters, flags and Will, then counted lists of subscriptions, 36-byte in-flight entries and owed deliveries with their PUBLISH bodies, then the handoff tail and a crc32."
+       width="920">
+</p>
+
+The handoff tail is `delivery_hw` (the dedupe cursor) and the apply
+cursors.
 
 Bounds: 32 subscriptions of up to 256 bytes, 16 in-flight flows, 16 owed
 deliveries with bodies up to 1920 bytes (the delivery ledger's bound),
 64 apply cursors. A session past any bound is refused at export, never
 truncated; a record whose counts or lengths do not account for its bytes
 exactly, or whose CRC does not match, is refused whole. The options byte
-is 0: the broker applies no MQTT 5 subscription options. The record
+is the MQTT 5 Subscription Options of the filter; `sub_id`, its
+Subscription Identifier, is there only when bit 6 is set. The record
 carries the clean-start flag and the Will (present, QoS, retain, delay,
 topic up to 256 bytes, payload up to 512), as QSR2 does; not
 flow-control credit, which the session's in-flight window and owed
@@ -342,7 +341,9 @@ horizon without a second send; a gap is refused. A response the frame
 edge refuses is held whole, production id and all, and offered again
 first. A re-offer that arrives before the anchor has read the worker's
 `MSG_ANCHOR_REANCHORED` (the worker sends both at once; the anchor reads
-responses before control) is held the same way until it has. A plain
+responses before control) is held the same way until it has. While one
+is held, control is still read: only an EXPORT_BEGIN waits for the
+responses its count covers. A plain
 response for a gated connection has no place in its numbering and is
 never written: a DISCONNECT closes the connection instead, anything else
 is dropped as a stale emitter's. Each new attachment gets a fresh gate.

@@ -343,17 +343,17 @@ fn release_conn(s: &mut Kafka, ci: usize) {
     s.conns[ci].len = 0;
 }
 
-fn find_conn(s: &mut Kafka, conn_id: wire::ConnId) -> usize {
+/// The slot of connection `conn_id`, given one if it has none. `None` when
+/// the table is full: a connection already being served keeps its slot.
+fn find_conn(s: &mut Kafka, conn_id: wire::ConnId) -> Option<usize> {
     if let Some(i) = lookup_conn(s, conn_id) {
-        return i;
+        return Some(i);
     }
-    // Table full: evict slot 0. Only a fraction of peer_router's client
-    // conns speak Kafka; the bench profile stays well inside 32.
-    let i = (0..KCONNS).find(|&i| s.conns[i].active == 0).unwrap_or(0);
+    let i = (0..KCONNS).find(|&i| s.conns[i].active == 0)?;
     release_conn(s, i);
     s.conns[i].conn_id = conn_id;
     s.conns[i].active = 1;
-    i
+    Some(i)
 }
 
 fn remember_topic(s: &mut Kafka, name: &[u8]) {
@@ -1000,24 +1000,30 @@ unsafe fn on_staged(s: &mut Kafka, sys: &SyscallTable, mtype: u8, n: usize) -> b
         let conn_id = u16::from_le_bytes([s.frame[0], s.frame[1]]);
         let now = dev_millis(sys);
 
-        // Connection closed: release this conn's reassembly slot and
-        // tell session_processor to drop conn-keyed state (groups).
+        // Connection closed: release this conn's reassembly slot. The
+        // module tells session_processor, which drops the state it keeps
+        // by connection (`tell_closed`).
         if mtype == wire::MSG_CONN_CLOSED {
             if let Some(ci) = lookup_conn(s, conn_id) {
                 release_conn(s, ci);
             }
-            // Forward as MSG_CONN_CLOSED (NOT MSG_SESSION_DISCONNECT —
-            // that type already means "MQTT DISCONNECT packet" on this
-            // fan-in lane and is claimed by session_processor's MQTT
-            // path). session_processor releases conn-keyed state on it.
-            let cb = conn_id.to_le_bytes();
-            forward(s.anchor, sys, wire::MSG_CONN_CLOSED, &cb);
             return false;
         }
         if n <= CID {
             return false;
         }
-        let ci = find_conn(s, conn_id);
+        let Some(ci) = find_conn(s, conn_id) else {
+            // Closed; a request the edge refuses is made again by its next
+            // record.
+            write_conn_mtype(
+                sys,
+                s.out_frames,
+                conn_id,
+                wire::MSG_CONN_CLOSE_REQUEST,
+                &[],
+            );
+            return false;
+        };
         if s.conns[ci].closing != OPEN {
             // Nothing more is taken from a connection that is closing.
             return false;
